@@ -29,9 +29,8 @@ class CashfreeService {
   String? _activeOrderId;
   CFSession? _lastSession;
 
-  /// Set to `false` for USB / Sideload testing (Sandbox mode)
-  /// Set to `true` when publishing to Google Play Store
-  static bool useProduction = AppEnv.cashfreeUseProduction;
+  /// Always use PRODUCTION for Play Store builds
+  static bool useProduction = true;
 
   /// Your LIVE / PRODUCTION Credentials loaded from AppEnv (.env)
   static String liveAppId = AppEnv.cashfreeLiveAppId;
@@ -134,7 +133,7 @@ class CashfreeService {
                 'customerEmail': customerEmail ?? 'customer@sabzeewala.com',
               }),
             )
-            .timeout(const Duration(seconds: 4));
+            .timeout(const Duration(seconds: 20));
 
         final data = jsonDecode(response.body);
         if (response.statusCode == 200 && data['success'] == true) {
@@ -159,9 +158,42 @@ class CashfreeService {
     final String activeAppId = isLive ? liveAppId : sandboxAppId;
     final String activeSecret = isLive ? liveSecretKey : sandboxSecretKey;
 
-    if (activeAppId.isEmpty || activeSecret.isEmpty) {
+    if (activeAppId.isEmpty) {
+      throw Exception('Cashfree App ID not configured.');
+    }
+
+    // Secret key is backend-only — never stored in the app.
+    // If empty, retry backend with a longer timeout before giving up.
+    if (activeSecret.isEmpty) {
+      if (activeBackend != null && activeBackend.isNotEmpty) {
+        try {
+          final String url =
+              '${activeBackend.replaceAll(RegExp(r'/+$'), '')}/api/cashfree/create-order';
+          final response = await http
+              .post(
+                Uri.parse(url),
+                headers: {'Content-Type': 'application/json'},
+                body: jsonEncode({
+                  'orderId': orderId,
+                  'orderAmount': orderAmount,
+                  'customerPhone': customerPhone,
+                  'customerName': customerName ?? 'Sabzee Customer',
+                  'customerEmail': customerEmail ?? 'customer@sabzeewala.com',
+                }),
+              )
+              .timeout(const Duration(seconds: 30));
+          final data = jsonDecode(response.body);
+          if (response.statusCode == 200 && data['success'] == true) {
+            return {
+              'paymentSessionId': data['paymentSessionId'] as String,
+              'orderId': (data['orderId'] ?? orderId) as String,
+              'environment': 'PRODUCTION',
+            };
+          }
+        } catch (_) {}
+      }
       throw Exception(
-        'Payment gateway keys not configured. Please pass .env file via --dart-define-from-file=.env',
+        'Payment service is starting up, please wait a moment and try again.',
       );
     }
 
@@ -250,7 +282,7 @@ class CashfreeService {
                 'customerEmail': customerEmail ?? 'customer@sabzeewala.com',
               }),
             )
-            .timeout(const Duration(seconds: 4));
+            .timeout(const Duration(seconds: 20));
 
         final data = jsonDecode(response.body);
         if (response.statusCode == 200 && data['success'] == true) {

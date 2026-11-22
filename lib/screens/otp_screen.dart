@@ -47,6 +47,10 @@ class _OtpScreenState extends State<OtpScreen> {
         _submitOtp();
       }
     });
+    // Auto-focus to enable Android SMS OTP autofill
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      _pinFocusNode.requestFocus();
+    });
   }
 
   @override
@@ -692,6 +696,7 @@ class _OtpScreenState extends State<OtpScreen> {
                 focusNode: _pinFocusNode,
                 keyboardType: TextInputType.number,
                 maxLength: 4,
+                autofillHints: const [AutofillHints.oneTimeCode],
                 decoration: const InputDecoration(
                   counterText: "",
                   border: InputBorder.none,

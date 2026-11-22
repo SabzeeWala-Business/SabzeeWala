@@ -458,8 +458,9 @@ class _CheckoutScreenState extends State<CheckoutScreen> {
                     children: [
                       _buildSummaryRow('Item Total', '₹${appState.cartSubtotal.toStringAsFixed(0)}'),
                       const SizedBox(height: 8),
-                      _buildSummaryRow('Delivery Fee', appState.isDeliveryFree ? 'FREE' : '₹${appState.deliveryFee.toStringAsFixed(0)}', isDiscount: appState.isDeliveryFree),
-                      const SizedBox(height: 8),
+                      // TODO: Uncomment delivery fee when testing is complete
+                      // _buildSummaryRow('Delivery Fee', appState.isDeliveryFree ? 'FREE' : '₹${appState.deliveryFee.toStringAsFixed(0)}', isDiscount: appState.isDeliveryFree),
+                      // const SizedBox(height: 8),
                       if (appState.packagingFee > 0) ...[
                         _buildSummaryRow('Packaging Fee', appState.isHandlingFree ? 'FREE' : '₹${appState.packagingFee.toStringAsFixed(0)}', isDiscount: appState.isHandlingFree),
                         const SizedBox(height: 8),

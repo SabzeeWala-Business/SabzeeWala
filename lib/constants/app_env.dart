@@ -1,21 +1,22 @@
 class AppEnv {
-  // Supabase Configuration
+  // Supabase Configuration (Injected via --dart-define-from-file=.env)
   static const String supabaseUrl = String.fromEnvironment(
     'SUPABASE_URL',
-    defaultValue: 'https://mhqyaqvnlurqamojelae.supabase.co',
+    defaultValue: '',
   );
 
   static const String supabaseAnonKey = String.fromEnvironment(
     'SUPABASE_ANON_KEY',
-    defaultValue: 'eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6Im1ocXlhcXZubHVycWFtb2plbGFlIiwicm9sZSI6InNlcnZpY2Vfcm9sZSIsImlhdCI6MTc5MTg4NTIwNiwiZXhwIjoyMTA3NDYxMjA2fQ.Nmb5WhS0INMzJtzJHUDVRF0rFulzD8qAEJ9Ngt8SzMI',
-  );
-
-  // Cashfree Payment Gateway Configuration
-  static const String cashfreeLiveAppId = String.fromEnvironment(
-    'CASHFREE_LIVE_APP_ID',
     defaultValue: '',
   );
 
+  // Cashfree Payment Gateway Configuration (Injected via --dart-define-from-file=.env)
+  static const String cashfreeLiveAppId = String.fromEnvironment(
+    'CASHFREE_LIVE_APP_ID',
+    defaultValue: '1454505caa4d61e5d8170d98dfc5054541',
+  );
+
+  // Secret key is never stored in the app — backend handles order creation
   static const String cashfreeLiveSecretKey = String.fromEnvironment(
     'CASHFREE_LIVE_SECRET_KEY',
     defaultValue: '',
@@ -23,9 +24,10 @@ class AppEnv {
 
   static const String cashfreeSandboxAppId = String.fromEnvironment(
     'CASHFREE_SANDBOX_APP_ID',
-    defaultValue: '',
+    defaultValue: 'TEST112769761218910b463ff777e67767967211',
   );
 
+  // Secret key is never stored in the app — backend handles order creation
   static const String cashfreeSandboxSecretKey = String.fromEnvironment(
     'CASHFREE_SANDBOX_SECRET_KEY',
     defaultValue: '',
@@ -33,18 +35,18 @@ class AppEnv {
 
   static const bool cashfreeUseProduction = bool.fromEnvironment(
     'CASHFREE_USE_PRODUCTION',
-    defaultValue: true,
+    defaultValue: true, // Always PRODUCTION for Play Store builds
   );
 
-  // MSG91 OTP Configuration
+  // MSG91 OTP Configuration (Injected via --dart-define-from-file=.env)
   static const String msg91WidgetId = String.fromEnvironment(
     'MSG91_WIDGET_ID',
-    defaultValue: '366a6c72486d383432333133',
+    defaultValue: '',
   );
 
   static const String msg91AuthToken = String.fromEnvironment(
     'MSG91_AUTH_KEY',
-    defaultValue: '581008TyjZUr05p26acd2169P1',
+    defaultValue: '',
   );
 
   // Backend API URL

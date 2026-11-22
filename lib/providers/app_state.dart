@@ -99,7 +99,10 @@ class AppState extends ChangeNotifier {
     }
 
     final Position position = await Geolocator.getCurrentPosition(
-      desiredAccuracy: LocationAccuracy.high,
+      locationSettings: const LocationSettings(
+        accuracy: LocationAccuracy.high,
+        timeLimit: Duration(seconds: 15),
+      ),
     );
 
     try {
@@ -2075,6 +2078,9 @@ class AppState extends ChangeNotifier {
       }
     }
     
+    // Auto-apply: only consider coupons when cart meets ₹200 minimum
+    if (cartSubtotal < 200) return null;
+    
     // Otherwise, find the best eligible coupon automatically!
     CouponOffer? bestCoupon;
     double maxDiscount = -1.0;
@@ -2145,7 +2151,8 @@ class AppState extends ChangeNotifier {
   // Base Fees
   double get deliveryFee => (cartSubtotal > 0 && !_isStorePickup) ? 30.0 : 0.0;
   bool get isDeliveryFree => cartSubtotal >= 139;
-  double get activeDeliveryFee => isDeliveryFree ? 0.0 : deliveryFee;
+  // TODO: Re-enable delivery fee after testing
+  double get activeDeliveryFee => 0.0; // isDeliveryFree ? 0.0 : deliveryFee;
 
   double get packagingFee => 0.0;
   bool get isHandlingFree => true;

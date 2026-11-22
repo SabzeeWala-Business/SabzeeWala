@@ -96,7 +96,10 @@ void main() async {
     print("Firebase initialization error: $e");
   }
 
-  if (supabaseUrl != 'YOUR_SUPABASE_URL' && supabaseAnonKey != 'YOUR_SUPABASE_ANON_KEY') {
+  if (supabaseUrl.isNotEmpty &&
+      supabaseAnonKey.isNotEmpty &&
+      supabaseUrl != 'YOUR_SUPABASE_URL' &&
+      supabaseAnonKey != 'YOUR_SUPABASE_ANON_KEY') {
     try {
       await Supabase.initialize(
         url: supabaseUrl,
