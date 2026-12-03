@@ -21,8 +21,13 @@ export function Modal({ open = true, title, onClose, children, wide }) {
   );
 }
 
-export function Empty({ text = 'No data yet' }) {
-  return <div className="sz-empty">{text}</div>;
+export function Empty({ text, message }) {
+  return (
+    <div className="sz-empty">
+      <div className="sz-empty-icon" aria-hidden="true">🥬</div>
+      <div>{text || message || 'No data yet'}</div>
+    </div>
+  );
 }
 
 export function MissingTable({ name }) {
@@ -36,41 +41,25 @@ export function MissingTable({ name }) {
 
 export function PageHead({ title, subtitle, actions }) {
   return (
-    <div
-      style={{
-        display: 'flex',
-        justifyContent: 'space-between',
-        gap: 12,
-        flexWrap: 'wrap',
-        alignItems: 'flex-start',
-        marginBottom: 18,
-      }}
-    >
+    <div className="sz-page-head">
       <div>
-        <h2
-          style={{
-            fontFamily: 'var(--font-display)',
-            fontSize: 22,
-            fontWeight: 800,
-            letterSpacing: '-0.03em',
-          }}
-        >
-          {title}
-        </h2>
-        {subtitle && (
-          <p style={{ color: 'var(--text-muted)', fontSize: 13, marginTop: 4 }}>{subtitle}</p>
-        )}
+        <h2 className="sz-page-title">{title}</h2>
+        {subtitle && <p className="sz-page-subtitle">{subtitle}</p>}
       </div>
-      {actions && <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>{actions}</div>}
+      {actions && <div className="sz-page-actions">{actions}</div>}
     </div>
   );
 }
 
-export function Stat({ label, value, tone = 'green' }) {
+export function Stat({ label, value, tone = 'green', sub, icon }) {
   return (
     <div className={`sz-stat ${tone}`}>
-      <div className="label">{label}</div>
+      <div className="sz-stat-head">
+        <div className="label">{label}</div>
+        {icon && <span className="sz-stat-icon" aria-hidden="true">{icon}</span>}
+      </div>
       <div className="value">{value}</div>
+      {sub && <div className="sz-stat-sub">{sub}</div>}
     </div>
   );
 }

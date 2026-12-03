@@ -4,6 +4,8 @@ import { statusPill } from '../utils/admin';
 import { PageHead, Modal, Empty } from '../components/ui';
 import ImageUploader from '../components/ImageUploader';
 
+const STANDARD_UNITS = ['kg', 'g', 'ml', 'L', 'pcs', 'pack', 'bunch', 'dozen'];
+
 export default function ProductsPage() {
   const [products, setProducts] = useState([]);
   const [categories, setCategories] = useState([]);
@@ -115,6 +117,7 @@ export default function ProductsPage() {
       is_new_launch: !!p.is_new_launch,
       image_url: p.image_url || '',
       status: p.status || 'active',
+      originalVariantIds: existingVariants.map((v) => v.id).filter(Boolean),
       variants: existingVariants.length > 0
         ? existingVariants
         : [{ id: '', weight: '1', unit: 'kg', mrp: '40', selling_price: '30', purchase_price: '20', stock_total: '50' }],
@@ -161,24 +164,57 @@ export default function ProductsPage() {
       return;
     }
 
-    // 2. Upsert Variants
+    // Validate variants before saving
     for (const v of form.variants) {
-      const variantId = v.id || `var_${prodId}_${v.weight}${v.unit}_${Date.now()}`;
-      const { error: vErr } = await supabase.from('product_variants').upsert({
+      const w = parseFloat(v.weight);
+      const sell = parseFloat(v.selling_price);
+      const mrp = parseFloat(v.mrp || 0);
+      if (!w || w <= 0) {
+        setError('Every variant must have a weight/quantity greater than 0.');
+        return;
+      }
+      if (!sell || sell <= 0) {
+        setError(`Selling price must be greater than 0 for ${v.weight} ${v.unit}.`);
+        return;
+      }
+      if (mrp > 0 && mrp < sell) {
+        setError(`MRP (₹${mrp}) cannot be less than Selling Price (₹${sell}) for ${v.weight} ${v.unit}.`);
+        return;
+      }
+    }
+
+    // 2. Upsert Variants
+    const keptVariantIds = new Set();
+    for (const v of form.variants) {
+      const variantId = v.id || `var_${prodId}_${v.weight}${v.unit}_${Date.now()}`.replace(/\s+/g, '');
+      keptVariantIds.add(variantId);
+      const payload = {
         id: variantId,
         product_id: prodId,
         weight: parseFloat(v.weight) || 1,
-        unit: v.unit || 'kg',
+        unit: (v.unit || 'kg').trim(),
         mrp: parseFloat(v.mrp) || 0,
         selling_price: parseFloat(v.selling_price) || 0,
-        stock_total: parseInt(v.stock_total, 10) || 0,
-        sku: `SKU_${prodId.toUpperCase()}_${v.weight}${v.unit}`,
-      });
+        purchase_price: parseFloat(v.purchase_price) || 0,
+        stock_total: Math.max(0, parseInt(v.stock_total, 10) || 0),
+        sku: `SKU_${prodId.toUpperCase()}_${v.weight}${v.unit}`.replace(/\s+/g, ''),
+      };
+      let { error: vErr } = await supabase.from('product_variants').upsert(payload);
+      if (vErr && vErr.message?.includes('purchase_price')) {
+        delete payload.purchase_price;
+        ({ error: vErr } = await supabase.from('product_variants').upsert(payload));
+      }
       if (vErr) {
         console.error('Error saving variant:', vErr);
-        setError(`Failed to save variant ${v.weight}${v.unit}: ${vErr.message}`);
+        setError(`Failed to save variant ${v.weight} ${v.unit}: ${vErr.message}`);
         return;
       }
+    }
+
+    // 3. Remove deleted variants that were removed in the modal
+    const removedIds = (form.originalVariantIds || []).filter((id) => !keptVariantIds.has(id));
+    if (removedIds.length > 0) {
+      await supabase.from('product_variants').delete().in('id', removedIds);
     }
 
     setSuccess('Product and variants saved successfully!');
@@ -530,12 +566,12 @@ export default function ProductsPage() {
                       <div>
                         <span style={{ fontSize: 10, color: '#888' }}>Unit</span>
                         <select value={v.unit} onChange={(e) => updateVariantRow(idx, 'unit', e.target.value)}>
-                          <option value="kg">kg</option>
-                          <option value="g">g</option>
-                          <option value="pcs">pcs</option>
-                          <option value="bunch">bunch</option>
-                          <option value="pack">pack</option>
-                          <option value="L">L</option>
+                          {STANDARD_UNITS.map((u) => (
+                            <option key={u} value={u}>{u}</option>
+                          ))}
+                          {v.unit && !STANDARD_UNITS.includes(v.unit) && (
+                            <option value={v.unit}>{v.unit}</option>
+                          )}
                         </select>
                       </div>
                       <div>

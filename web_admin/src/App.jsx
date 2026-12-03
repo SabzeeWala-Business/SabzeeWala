@@ -1,6 +1,8 @@
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import { supabase, getOtpSession, clearOtpSession } from './supabase';
+import { useNotifications } from './hooks/useNotifications';
 import AuthScreen from './components/AuthScreen';
+import AdminThemedBackground from './components/AdminThemedBackground';
 import Dashboard from './pages/Dashboard';
 import CategoriesPage from './pages/CategoriesPage';
 import SubCategoriesPage from './pages/SubCategoriesPage';
@@ -90,6 +92,18 @@ export default function App() {
   const [pending, setPending] = useState(0);
   const [toast, setToast] = useState(null);
   const [mobileOpen, setMobileOpen] = useState(false);
+  const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
+
+  /* ── Real-time + 7-day notification feed ── */
+  const {
+    notifications,
+    unreadCount,
+    loading: notifLoading,
+    refresh: refreshNotifications,
+    markAsRead,
+    markAllRead,
+    clearAll,
+  } = useNotifications();
 
   const refreshPending = useCallback(async () => {
     const { count } = await supabase
@@ -253,19 +267,26 @@ export default function App() {
 
   if (loading) {
     return (
-      <div className="sz-loading" style={{ minHeight: '100vh' }}>
-        <div className="sz-spinner" />
-        Starting Sabzee Admin…
+      <div className="sz-loading sz-loading-screen" style={{ minHeight: '100vh' }}>
+        <AdminThemedBackground variant="full" />
+        <div className="sz-loading-card">
+          <div className="sz-spinner" />
+          <strong>Starting Sabzee Admin…</strong>
+          <span>Preparing fresh operations dashboard</span>
+        </div>
       </div>
     );
   }
 
   if (accessError) {
     return (
-      <div className="sz-loading" style={{ minHeight: '100vh', background: '#fee2e2', color: '#991b1b' }}>
-        <div style={{ fontSize: 42, marginBottom: 12 }}>🚫</div>
-        <div style={{ fontWeight: 800, fontSize: 18 }}>{accessError}</div>
-        <div style={{ fontSize: 13, marginTop: 8, color: '#b91c1c' }}>Signing out…</div>
+      <div className="sz-loading sz-loading-screen" style={{ minHeight: '100vh', background: '#fef2f2', color: '#991b1b' }}>
+        <AdminThemedBackground variant="full" />
+        <div className="sz-loading-card" style={{ borderColor: '#fecaca' }}>
+          <div style={{ fontSize: 42, marginBottom: 4 }}>🚫</div>
+          <div style={{ fontWeight: 800, fontSize: 18 }}>{accessError}</div>
+          <div style={{ fontSize: 13, color: '#b91c1c' }}>Signing out…</div>
+        </div>
       </div>
     );
   }
@@ -308,7 +329,18 @@ export default function App() {
 
     switch (page) {
       case 'dashboard':
-        return <Dashboard onNavigate={go} />;
+        return (
+          <Dashboard
+            onNavigate={go}
+            notifications={notifications}
+            unreadCount={unreadCount}
+            notifLoading={notifLoading}
+            refreshNotifications={refreshNotifications}
+            markAsRead={markAsRead}
+            markAllRead={markAllRead}
+            clearAll={clearAll}
+          />
+        );
       case 'categories':
         return <CategoriesPage />;
       case 'subcategories':
@@ -426,90 +458,160 @@ export default function App() {
   };
 
   return (
-    <div className="sz-shell">
+    <div className={`sz-shell${sidebarCollapsed ? ' sidebar-collapsed' : ''}`}>
       {mobileOpen && <div className="sz-overlay" onClick={() => setMobileOpen(false)} />}
       <aside className={`sz-sidebar ${mobileOpen ? 'open' : ''}`}>
-        <div className="sz-brand">
-          <div className="sz-brand-mark">S</div>
-          <div>
-            <h1>Sabzee Admin</h1>
-            <span>10-min delivery app</span>
-          </div>
+        {/* Decorative subtle produce accents behind sidebar */}
+        <div className="sz-sidebar-decor" aria-hidden="true">
+          <span className="sz-sb-glow sz-sb-glow-1" />
+          <span className="sz-sb-glow sz-sb-glow-2" />
+          <svg className="sz-sb-icons" viewBox="0 0 248 600" preserveAspectRatio="xMidYMin slice">
+            <g opacity="0.08" fill="none" stroke="#a7f3d0" strokeWidth="2.2" strokeLinecap="round" strokeLinejoin="round">
+              <circle cx="204" cy="78" r="14" />
+              <path d="M198 63c4 3 8 3 12 0" />
+              <path d="M36 196c-8-6-10-18 0-26 10 8 8 20 0 26z" />
+              <path d="M36 175v24" />
+              <path d="M210 315l-12 22-8-4 8-22z" />
+              <circle cx="42" cy="430" r="12" />
+              <path d="M42 414v4M36 418l6 2 6-2" />
+              <path d="M198 510c0-10 14-14 18-4 4 10-8 18-18 4z" />
+            </g>
+          </svg>
         </div>
+
+        <div className="sz-brand">
+          <div className="sz-brand-main">
+            <div className="sz-brand-mark">S</div>
+            <div className="sz-brand-text">
+              <h1>Sabzee Admin</h1>
+              <span>⚡ 10-min delivery</span>
+            </div>
+          </div>
+          {/* Compact desktop collapse / expand button placed neatly at top */}
+          <button
+            type="button"
+            className="sz-sidebar-toggle"
+            title={sidebarCollapsed ? 'Expand sidebar' : 'Collapse sidebar'}
+            aria-label={sidebarCollapsed ? 'Expand sidebar' : 'Collapse sidebar'}
+            onClick={() => setSidebarCollapsed((v) => !v)}
+          >
+            <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round" strokeLinejoin="round">
+              {sidebarCollapsed ? (
+                <path d="M6 3l5 5-5 5" />
+              ) : (
+                <path d="M10 3L5 8l5 5" />
+              )}
+            </svg>
+          </button>
+        </div>
+
         <nav className="sz-nav">
           {visibleNav.map((group) => (
-            <div key={group.label}>
-              <div className="sz-nav-label">{group.label}</div>
+            <div key={group.label} className="sz-nav-group">
+              <div className="sz-nav-label">
+                <span>{group.label}</span>
+              </div>
               {group.items.map((item) => (
                 <button
-                  key={item.id}
+                  key={`${group.label}-${item.id}`}
                   type="button"
+                  title={item.label}
                   className={`sz-nav-btn ${page === item.id ? 'active' : ''}`}
                   onClick={() => go(item.id)}
                 >
-                  <span>{item.icon}</span>
-                  <span style={{ flex: 1 }}>{item.label}</span>
+                  <span className="sz-nav-icon" aria-hidden="true">
+                    {item.icon}
+                    {item.badge && pending > 0 && <span className="sz-nav-dot" />}
+                  </span>
+                  <span className="sz-nav-text">{item.label}</span>
                   {item.badge && pending > 0 && <span className="badge">{pending}</span>}
                 </button>
               ))}
             </div>
           ))}
         </nav>
+
         <div className="sz-sidebar-foot">
-          <div style={{ display: 'flex', gap: 10, alignItems: 'center', marginBottom: 10 }}>
+          <div className="sz-sidebar-user">
             <div
-              style={{
-                width: 36,
-                height: 36,
-                borderRadius: 10,
-                background: roleBadge.color,
-                color: '#fff',
-                display: 'grid',
-                placeItems: 'center',
-                fontWeight: 800,
-                fontSize: 16,
-              }}
+              className="sz-sidebar-avatar"
+              title={`${adminName} (${roleBadge.label})`}
+              style={{ background: roleBadge.color }}
             >
               {roleBadge.icon}
             </div>
-            <div style={{ overflow: 'hidden' }}>
-              <div style={{ fontSize: 13, fontWeight: 700, whiteSpace: 'nowrap', textOverflow: 'ellipsis', overflow: 'hidden' }}>
-                {adminName}
-              </div>
-              <div
-                style={{
-                  fontSize: 11,
-                  color: '#a7f3d0',
-                  fontWeight: 600,
-                  display: 'flex',
-                  alignItems: 'center',
-                  gap: 4,
-                }}
-              >
+            <div className="sz-sidebar-user-meta">
+              <div className="sz-sidebar-user-name">{adminName}</div>
+              <div className="sz-sidebar-user-role">
                 <span>{roleBadge.label}</span>
               </div>
             </div>
           </div>
-          <button type="button" className="btn btn-danger" style={{ width: '100%' }} onClick={logout}>
-            Logout
+          <button
+            type="button"
+            className="sz-logout-btn"
+            title="Logout"
+            onClick={logout}
+          >
+            <svg className="sz-logout-icon" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round" strokeLinejoin="round">
+              <path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4" />
+              <polyline points="16 17 21 12 16 7" />
+              <line x1="21" y1="12" x2="9" y2="12" />
+            </svg>
+            <span className="sz-logout-text">Logout</span>
           </button>
         </div>
       </aside>
 
       <div className="sz-main">
+        <AdminThemedBackground variant="main" />
+        <div className="sz-welcome-bar">
+          <div className="sz-welcome-left">
+            <span className="sz-welcome-wave" aria-hidden="true">👋</span>
+            <div className="sz-welcome-copy">
+              <span className="sz-welcome-label">Welcome back,</span>{' '}
+              <strong className="sz-welcome-name">{adminName}</strong>
+            </div>
+            <span
+              className="sz-welcome-role"
+              style={{ '--role-color': roleBadge.color }}
+            >
+              <span>{roleBadge.icon}</span>
+              <span>{roleBadge.label}</span>
+            </span>
+          </div>
+          <div className="sz-welcome-right">
+            <span className="sz-blinkit-chip">⚡ Sabzee Quick-Commerce</span>
+          </div>
+        </div>
         <header className="sz-topbar">
           <button type="button" className="btn btn-ghost mobile-menu-btn" onClick={() => setMobileOpen((v) => !v)}>
             ☰
           </button>
           <div style={{ flex: 1 }}>
             <h2>{TITLES[page] || 'Dashboard'}</h2>
-            <p>Live</p>
+            <p className="sz-live-status">
+              <span className="sz-live-dot" aria-hidden="true" />
+              Live Operations
+            </p>
           </div>
           {pending > 0 && (
             <button type="button" className="btn btn-warn btn-sm" onClick={() => go('orders')}>
               {pending} pending orders
             </button>
           )}
+          {/* Activity Bell */}
+          <button
+            type="button"
+            className="sz-notif-bell-btn"
+            title="Activity feed"
+            onClick={() => { go('dashboard'); markAllRead(); }}
+          >
+            🔔
+            {unreadCount > 0 && (
+              <span className="sz-notif-bell-badge">{unreadCount > 9 ? '9+' : unreadCount}</span>
+            )}
+          </button>
         </header>
         <div className="sz-content">{renderPage()}</div>
       </div>

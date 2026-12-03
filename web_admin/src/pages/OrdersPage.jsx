@@ -383,9 +383,11 @@ export default function OrdersPage() {
               <div
                 key={col.id}
                 style={{
-                  background: '#f8fafc',
-                  borderRadius: 14,
-                  border: `1px solid #e2e8f0`,
+                  background: 'rgba(255, 255, 255, 0.88)',
+                  backdropFilter: 'blur(10px)',
+                  borderRadius: 16,
+                  border: '1px solid var(--border)',
+                  boxShadow: 'var(--shadow)',
                   padding: 12,
                   minHeight: 450,
                   display: 'flex',

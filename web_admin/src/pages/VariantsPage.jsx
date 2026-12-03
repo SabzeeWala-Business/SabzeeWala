@@ -4,6 +4,8 @@ import { money } from '../utils/admin';
 import { getMarketPacks, packKey } from '../utils/marketPacks';
 import { PageHead, Modal, Empty } from '../components/ui';
 
+const VARIANT_UNITS = ['g', 'kg', 'ml', 'L', 'liter', 'pcs', 'pack', 'bunch', 'dozen'];
+
 export default function VariantsPage() {
   const [variants, setVariants] = useState([]);
   const [products, setProducts] = useState([]);
@@ -55,14 +57,30 @@ export default function VariantsPage() {
 
   const save = async (e) => {
     e.preventDefault();
+    setError('');
+    const w = parseFloat(form.weight);
+    const mrp = parseFloat(form.mrp || 0);
+    const sell = parseFloat(form.selling_price || 0);
+    if (!w || w <= 0) {
+      setError('Weight/quantity must be greater than 0.');
+      return;
+    }
+    if (!sell || sell <= 0) {
+      setError('Selling price must be greater than 0.');
+      return;
+    }
+    if (mrp > 0 && mrp < sell) {
+      setError(`MRP (₹${mrp}) cannot be less than Selling price (₹${sell}).`);
+      return;
+    }
     const id = form.id || `var_${Date.now()}`;
     const payload = {
       id,
       product_id: form.product_id,
-      weight: form.weight,
-      unit: form.unit,
-      mrp: parseFloat(form.mrp || 0),
-      selling_price: parseFloat(form.selling_price || 0),
+      weight: w,
+      unit: (form.unit || 'g').trim(),
+      mrp,
+      selling_price: sell,
       sku: form.sku || `SKU_${id}`.toUpperCase(),
     };
     if (form.stock_total !== '' && form.stock_total != null) {
@@ -298,12 +316,12 @@ export default function VariantsPage() {
             <div>
               <label>Unit</label>
               <select value={form.unit} onChange={(e) => setForm({ ...form, unit: e.target.value })}>
-                <option value="g">g</option>
-                <option value="kg">kg</option>
-                <option value="ml">ml</option>
-                <option value="liter">liter</option>
-                <option value="pcs">pcs</option>
-                <option value="dozen">dozen</option>
+                {VARIANT_UNITS.map((u) => (
+                  <option key={u} value={u}>{u}</option>
+                ))}
+                {form.unit && !VARIANT_UNITS.includes(form.unit) && (
+                  <option value={form.unit}>{form.unit}</option>
+                )}
               </select>
             </div>
           </div>

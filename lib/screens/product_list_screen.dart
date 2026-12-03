@@ -8,6 +8,9 @@ import 'cart_screen.dart';
 import 'search_screen.dart';
 import '../widgets/product_image.dart';
 import '../widgets/quantity_selector_sheet.dart';
+import '../utils/smooth_route.dart';
+import '../widgets/cart_fly_overlay.dart';
+import '../widgets/category_themed_background.dart';
 
 class ProductListScreen extends StatefulWidget {
   final String categoryName;
@@ -25,13 +28,21 @@ class ProductListScreen extends StatefulWidget {
 
 class _ProductListScreenState extends State<ProductListScreen> {
   String _selectedSubCategory = "All";
+  final GlobalKey _appBarCartKey = GlobalKey();
 
   @override
   void initState() {
     super.initState();
+    CartFlyOverlay.registerTarget(_appBarCartKey);
     if (widget.initialSubCategoryName != null) {
       _selectedSubCategory = widget.initialSubCategoryName!;
     }
+  }
+
+  @override
+  void dispose() {
+    CartFlyOverlay.unregisterTarget(_appBarCartKey);
+    super.dispose();
   }
 
   Widget _buildUnitDropdown(Product product, AppState appState) {
@@ -131,11 +142,12 @@ class _ProductListScreenState extends State<ProductListScreen> {
             onPressed: () {
               Navigator.push(
                 context,
-                MaterialPageRoute(builder: (context) => const SearchScreen()),
+                smoothRoute(const SearchScreen()),
               );
             },
           ),
           Stack(
+            key: _appBarCartKey,
             alignment: Alignment.center,
             children: [
               IconButton(
@@ -143,10 +155,7 @@ class _ProductListScreenState extends State<ProductListScreen> {
                 onPressed: () {
                   Navigator.push(
                     context,
-                    MaterialPageRoute(
-                      builder: (context) =>
-                          const CartScreen(showBackButton: true),
-                    ),
+                    smoothRoute(const CartScreen(showBackButton: true)),
                   );
                 },
               ),
@@ -227,7 +236,9 @@ class _ProductListScreenState extends State<ProductListScreen> {
 
           // Product List Grid/ListView
           Expanded(
-            child: displayedProducts.isEmpty
+            child: CategoryThemedBackground(
+              categoryName: widget.categoryName,
+              child: displayedProducts.isEmpty
                 ? const Center(
                     child: Text(
                       'No products in this category yet!',
@@ -235,6 +246,8 @@ class _ProductListScreenState extends State<ProductListScreen> {
                     ),
                   )
                 : ListView.separated(
+                    cacheExtent: 400,
+                    physics: const BouncingScrollPhysics(),
                     padding: const EdgeInsets.all(16),
                     itemCount: displayedProducts.length,
                     separatorBuilder: (context, index) =>
@@ -254,10 +267,7 @@ class _ProductListScreenState extends State<ProductListScreen> {
                         onTap: () {
                           Navigator.push(
                             context,
-                            MaterialPageRoute(
-                              builder: (context) =>
-                                  ProductDetailScreen(product: product),
-                            ),
+                            smoothRoute(ProductDetailScreen(product: product)),
                           );
                         },
                         child: Container(
@@ -355,16 +365,36 @@ class _ProductListScreenState extends State<ProductListScreen> {
                               ),
 
                               // Cart Add/Control widget
-                              cartQty == 0
-                                  ? ElevatedButton(
-                                      onPressed: () {
-                                        appState.addToCart(
-                                          product,
-                                          selectedUnit: selectedUnit,
-                                          price: activePrice,
-                                          originalPrice: activeOriginalPrice,
-                                        );
-                                      },
+                              !appState.isProductInStock(product.id, selectedUnit: selectedUnit)
+                                  ? Container(
+                                      padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+                                      decoration: BoxDecoration(
+                                        color: Colors.grey.shade100,
+                                        borderRadius: BorderRadius.circular(8),
+                                        border: Border.all(color: Colors.grey.shade300, width: 0.8),
+                                      ),
+                                      child: Text(
+                                        'SOLD OUT',
+                                        style: TextStyle(
+                                          fontSize: 11,
+                                          fontWeight: FontWeight.bold,
+                                          color: Colors.grey.shade500,
+                                        ),
+                                      ),
+                                    )
+                                  : cartQty == 0
+                                      ? ElevatedButton(
+                                          onPressed: () {
+                                            final added = appState.addToCart(
+                                              product,
+                                              selectedUnit: selectedUnit,
+                                              price: activePrice,
+                                              originalPrice: activeOriginalPrice,
+                                            );
+                                            if (added) {
+                                              CartFlyOverlay.fly(context, imageUrl: product.imageUrl);
+                                            }
+                                          },
                                       style: ElevatedButton.styleFrom(
                                         backgroundColor: Colors.white,
                                         foregroundColor: AppColors.primary,
@@ -446,13 +476,17 @@ class _ProductListScreenState extends State<ProductListScreen> {
                                               color: Colors.white,
                                               size: 16,
                                             ),
-                                            onPressed: () =>
-                                                appState.addToCart(
-                                                  product,
-                                                  selectedUnit: selectedUnit,
-                                                  price: activePrice,
-                                                  originalPrice: activeOriginalPrice,
-                                                ),
+                                            onPressed: () {
+                                              final added = appState.addToCart(
+                                                product,
+                                                selectedUnit: selectedUnit,
+                                                price: activePrice,
+                                                originalPrice: activeOriginalPrice,
+                                              );
+                                              if (added) {
+                                                CartFlyOverlay.fly(context, imageUrl: product.imageUrl);
+                                              }
+                                            },
                                             padding: const EdgeInsets.all(4),
                                             constraints: const BoxConstraints(),
                                           ),
@@ -465,6 +499,7 @@ class _ProductListScreenState extends State<ProductListScreen> {
                       );
                     },
                   ),
+            ),
           ),
         ],
       ),

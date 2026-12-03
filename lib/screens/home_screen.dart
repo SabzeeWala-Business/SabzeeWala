@@ -15,6 +15,8 @@ import 'address_screen.dart';
 import '../widgets/product_image.dart';
 import '../services/supabase_service.dart';
 import 'package:cached_network_image/cached_network_image.dart';
+import '../utils/smooth_route.dart';
+import '../widgets/cart_fly_overlay.dart';
 
 class HomeScreen extends StatefulWidget {
   const HomeScreen({super.key});
@@ -24,8 +26,6 @@ class HomeScreen extends StatefulWidget {
 }
 
 class _HomeScreenState extends State<HomeScreen> with AutomaticKeepAliveClientMixin {
-  int _activeSliderIndex = 0;
-  late final PageController _pageController;
   bool _didCheckLocation = false;
 
   @override
@@ -34,7 +34,6 @@ class _HomeScreenState extends State<HomeScreen> with AutomaticKeepAliveClientMi
   @override
   void initState() {
     super.initState();
-    _pageController = PageController(viewportFraction: 0.94);
     SupabaseService().updateUserActivity('browsing');
   }
 
@@ -311,8 +310,7 @@ class _HomeScreenState extends State<HomeScreen> with AutomaticKeepAliveClientMi
                       Navigator.pop(context);
                       Navigator.push(
                         context,
-                        MaterialPageRoute(
-                            builder: (context) => AddressScreen()),
+                        smoothRoute(AddressScreen()),
                       );
                     },
                     style: OutlinedButton.styleFrom(
@@ -686,14 +684,46 @@ class _HomeScreenState extends State<HomeScreen> with AutomaticKeepAliveClientMi
 
   @override
   void dispose() {
-    _pageController.dispose();
     super.dispose();
   }
+
+  static const Set<String> _organicVegIds = {
+    'veg_tomato',
+    'veg_cabbage',
+    'veg_potato',
+    'veg_cauliflower',
+    'veg_cucumber',
+    'veg_capsicum',
+  };
+
+  static const Set<String> _newLaunchIds = {
+    'fr_kiwi',
+    'fr_kashmiri_guava',
+    'dy_ice_cream',
+    'bv_sting_energy_drink',
+  };
 
   @override
   Widget build(BuildContext context) {
     super.build(context);
-    final appState = Provider.of<AppState>(context);
+    final appState = context.read<AppState>();
+
+    // Select only screen-level structural fields so cart/favorite/unit taps
+    // never rebuild the entire HomeScreen tree.
+    context.select<AppState, (bool, int, int, int, bool, bool, String?, String, bool, int)>(
+      (s) => (
+        s.isCatalogLoading,
+        s.products.length,
+        s.categories.length,
+        s.subCategories.length,
+        s.isAuthLoading,
+        s.hasSelectedLocation,
+        s.selectedAddress?.addressLine,
+        s.userCurrentLocation,
+        s.hasClaimedReferralReward,
+        s.addresses.length,
+      ),
+    );
 
     final bool hasCustomAddress = appState.addresses.any((a) => a.id != 'default_location_addr');
     if (!appState.isAuthLoading && !appState.hasSelectedLocation && !hasCustomAddress && !_didCheckLocation) {
@@ -709,23 +739,11 @@ class _HomeScreenState extends State<HomeScreen> with AutomaticKeepAliveClientMi
     final allProducts = appState.products;
     final List<Product> bestSellers = [];
     final List<Product> organicVegetables = allProducts
-        .where((p) => [
-              'veg_tomato',
-              'veg_cabbage',
-              'veg_potato',
-              'veg_cauliflower',
-              'veg_cucumber',
-              'veg_capsicum'
-            ].contains(p.id))
+        .where((p) => _organicVegIds.contains(p.id))
         .toList();
 
     final List<Product> newLaunchProducts = allProducts
-        .where((p) => [
-              'fr_kiwi',
-              'fr_kashmiri_guava',
-              'dy_ice_cream',
-              'bv_sting_energy_drink'
-            ].contains(p.id))
+        .where((p) => _newLaunchIds.contains(p.id))
         .toList();
 
 
@@ -745,8 +763,9 @@ class _HomeScreenState extends State<HomeScreen> with AutomaticKeepAliveClientMi
             crossAxisAlignment: CrossAxisAlignment.stretch,
             children: [
             // 1. WAVY GREEN HEADER CONTAINER (using ClipPath and HeaderWaveClipper)
-            Stack(
-              clipBehavior: Clip.none,
+            RepaintBoundary(
+              child: Stack(
+                clipBehavior: Clip.none,
               children: [
                 // Layered double wave line border at the bottom (Background Layer)
                 Positioned.fill(
@@ -953,9 +972,7 @@ class _HomeScreenState extends State<HomeScreen> with AutomaticKeepAliveClientMi
                                   onTap: () {
                                     Navigator.push(
                                       context,
-                                      MaterialPageRoute(
-                                        builder: (context) => const SearchScreen(),
-                                      ),
+                                      smoothRoute(const SearchScreen()),
                                     );
                                   },
                                   child: const Text(
@@ -971,9 +988,7 @@ class _HomeScreenState extends State<HomeScreen> with AutomaticKeepAliveClientMi
                                 onTap: () {
                                   Navigator.push(
                                     context,
-                                    MaterialPageRoute(
-                                      builder: (context) => const FavoritesScreen(),
-                                    ),
+                                    smoothRoute(const FavoritesScreen()),
                                   );
                                 },
                                 child: Container(
@@ -1055,93 +1070,12 @@ class _HomeScreenState extends State<HomeScreen> with AutomaticKeepAliveClientMi
                 ),
               ],
             ),
+            ),
             const SizedBox(height: 2),
 
-            // 4. MAIN PROMO SLIDER CAROUSEL (Poster banner matching mockup)
-            Container(
-              child: AspectRatio(
-                aspectRatio: 2.0, // Matches the exact 2:1 aspect ratio of the uploaded banners
-                child: PageView(
-                  controller: _pageController,
-                  onPageChanged: (idx) {
-                    setState(() {
-                      _activeSliderIndex = idx;
-                    });
-                  },
-                  children: [
-                    Padding(
-                      padding: const EdgeInsets.symmetric(horizontal: 4),
-                      child: ClipRRect(
-                        borderRadius: BorderRadius.circular(16),
-                        child: GestureDetector(
-                          onTap: () {
-                            appState.openCategoryScreen(
-                              categoryName: 'Vegetables',
-                            );
-                          },
-                          child: Image.asset(
-                            'assets/images/home_banner_1.jpg',
-                            fit: BoxFit.fill,
-                          ),
-                        ),
-                      ),
-                    ),
-                    Padding(
-                      padding: const EdgeInsets.symmetric(horizontal: 4),
-                      child: ClipRRect(
-                        borderRadius: BorderRadius.circular(16),
-                        child: GestureDetector(
-                          onTap: () {
-                            appState.openCategoryScreen(
-                              categoryName: 'Dairy',
-                            );
-                          },
-                          child: Image.asset(
-                            'assets/images/home_banner_2.jpg',
-                            fit: BoxFit.fill,
-                          ),
-                        ),
-                      ),
-                    ),
-                    Padding(
-                      padding: const EdgeInsets.symmetric(horizontal: 4),
-                      child: ClipRRect(
-                        borderRadius: BorderRadius.circular(16),
-                        child: GestureDetector(
-                          onTap: () {
-                            appState.openCategoryScreen(
-                              categoryName: 'Fruits',
-                            );
-                          },
-                          child: Image.asset(
-                            'assets/images/home_banner_3.jpg',
-                            fit: BoxFit.fill,
-                          ),
-                        ),
-                      ),
-                    ),
-                  ],
-                ),
-              ),
-            ),
-            const SizedBox(height: 8),
-
-            // Indicator dots
-            Row(
-              mainAxisAlignment: MainAxisAlignment.center,
-              children: List.generate(3, (index) {
-                return Container(
-                  height: 6,
-                  width: _activeSliderIndex == index ? 16 : 6,
-                  margin: const EdgeInsets.symmetric(horizontal: 3),
-                  decoration: BoxDecoration(
-                    color: _activeSliderIndex == index
-                        ? const Color(0xFF2E7D32)
-                        : Colors.grey.shade300,
-                    borderRadius: BorderRadius.circular(3),
-                  ),
-                );
-              }),
+            // 4. MAIN PROMO SLIDER CAROUSEL
+            RepaintBoundary(
+              child: _BannerSlider(onCategoryOpen: appState.openCategoryScreen),
             ),
             const SizedBox(height: 8),
 
@@ -1261,31 +1195,61 @@ class _HomeScreenState extends State<HomeScreen> with AutomaticKeepAliveClientMi
 
             // 7.5. ORGANIC VEGETABLES
             if (organicVegetables.isNotEmpty) ...[
-              _buildSectionHeader(
-                title: 'Organic Vegetables',
-                onSeeAll: () {
-                  appState.openCategoryScreen(
-                    categoryName: 'Vegetables',
-                    organicOnly: true,
-                  );
-                },
-              ),
-              const SizedBox(height: 12),
-              SizedBox(
-                height: 175,
-                child: ListView.separated(
-                  physics: const BouncingScrollPhysics(),
-                  scrollDirection: Axis.horizontal,
-                  padding: const EdgeInsets.symmetric(horizontal: 16),
-                  itemCount: organicVegetables.length,
-                  separatorBuilder: (context, index) => const SizedBox(width: 12),
-                  itemBuilder: (context, index) {
-                    return _buildProductCarouselCard(
-                      context,
-                      appState,
-                      organicVegetables[index],
-                    );
-                  },
+              Container(
+                margin: const EdgeInsets.symmetric(horizontal: 10),
+                decoration: BoxDecoration(
+                  gradient: const LinearGradient(
+                    begin: Alignment.topLeft,
+                    end: Alignment.bottomRight,
+                    colors: [
+                      Color(0xFFF1FBF2),
+                      Color(0xFFE0F4E2),
+                      Color(0xFFEBF9EC),
+                    ],
+                  ),
+                  borderRadius: BorderRadius.circular(18),
+                  border: Border.all(
+                    color: const Color(0xFFC5E8C8),
+                    width: 1.0,
+                  ),
+                ),
+                child: ClipRRect(
+                  borderRadius: BorderRadius.circular(17),
+                  child: Padding(
+                    padding: const EdgeInsets.only(top: 10, bottom: 14),
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.stretch,
+                      children: [
+                        _buildSectionHeader(
+                          title: 'Organic Vegetables',
+                          onSeeAll: () {
+                            appState.openCategoryScreen(
+                              categoryName: 'Vegetables',
+                              organicOnly: true,
+                            );
+                          },
+                        ),
+                        const SizedBox(height: 12),
+                        SizedBox(
+                          height: 175,
+                          child: ListView.separated(
+                            physics: const BouncingScrollPhysics(),
+                            scrollDirection: Axis.horizontal,
+                            padding: const EdgeInsets.symmetric(horizontal: 16),
+                            itemCount: organicVegetables.length,
+                            separatorBuilder: (context, index) => const SizedBox(width: 12),
+                            itemBuilder: (context, index) {
+                              return _buildProductCarouselCard(
+                                context,
+                                appState,
+                                organicVegetables[index],
+                              );
+                            },
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
                 ),
               ),
               const SizedBox(height: 12),
@@ -1293,28 +1257,78 @@ class _HomeScreenState extends State<HomeScreen> with AutomaticKeepAliveClientMi
 
             // 8. NEW LAUNCH
             if (newLaunchProducts.isNotEmpty) ...[
-              _buildSectionHeader(
-                title: 'New Launch',
-                onSeeAll: () {
-                  appState.setNavIndex(1);
-                },
-              ),
-              const SizedBox(height: 12),
-              SizedBox(
-                height: 175,
-                child: ListView.separated(
-                  physics: const BouncingScrollPhysics(),
-                  scrollDirection: Axis.horizontal,
-                  padding: const EdgeInsets.symmetric(horizontal: 16),
-                  itemCount: newLaunchProducts.length,
-                  separatorBuilder: (context, index) => const SizedBox(width: 12),
-                  itemBuilder: (context, index) {
-                    return _buildProductCarouselCard(
-                      context,
-                      appState,
-                      newLaunchProducts[index],
-                    );
-                  },
+              Container(
+                margin: const EdgeInsets.symmetric(horizontal: 10),
+                padding: const EdgeInsets.all(1.6),
+                decoration: BoxDecoration(
+                  borderRadius: BorderRadius.circular(19),
+                  gradient: const LinearGradient(
+                    begin: Alignment.topLeft,
+                    end: Alignment.bottomRight,
+                    colors: [
+                      Color(0xFFFFFFFF),
+                      Color(0xFFFFC8BD),
+                      Color(0xFFFFF5F2),
+                      Color(0xFFFFB5C5),
+                      Color(0xFFFFFFFF),
+                    ],
+                    stops: [0.0, 0.25, 0.5, 0.78, 1.0],
+                  ),
+                  boxShadow: [
+                    BoxShadow(
+                      color: const Color(0xFFFFB5C0).withOpacity(0.24),
+                      blurRadius: 12,
+                      offset: const Offset(0, 4),
+                    ),
+                  ],
+                ),
+                child: ClipRRect(
+                  borderRadius: BorderRadius.circular(17.4),
+                  child: Container(
+                    decoration: const BoxDecoration(
+                      gradient: LinearGradient(
+                        begin: Alignment.topLeft,
+                        end: Alignment.bottomRight,
+                        colors: [
+                          Color(0xFFFFF3EE),
+                          Color(0xFFFFE4DF),
+                          Color(0xFFFFDBE4),
+                        ],
+                      ),
+                    ),
+                    child: Padding(
+                      padding: const EdgeInsets.only(top: 10, bottom: 14),
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.stretch,
+                        children: [
+                          _buildSectionHeader(
+                            title: 'New Launch',
+                            onSeeAll: () {
+                              appState.setNavIndex(1);
+                            },
+                          ),
+                          const SizedBox(height: 12),
+                          SizedBox(
+                            height: 175,
+                            child: ListView.separated(
+                              physics: const BouncingScrollPhysics(),
+                              scrollDirection: Axis.horizontal,
+                              padding: const EdgeInsets.symmetric(horizontal: 16),
+                              itemCount: newLaunchProducts.length,
+                              separatorBuilder: (context, index) => const SizedBox(width: 12),
+                              itemBuilder: (context, index) {
+                                return _buildProductCarouselCard(
+                                  context,
+                                  appState,
+                                  newLaunchProducts[index],
+                                );
+                              },
+                            ),
+                          ),
+                        ],
+                      ),
+                    ),
+                  ),
                 ),
               ),
               const SizedBox(height: 12),
@@ -1322,84 +1336,77 @@ class _HomeScreenState extends State<HomeScreen> with AutomaticKeepAliveClientMi
 
 
 
-            // 9. REFER & EARN
-            if (!appState.hasClaimedReferralReward) ...[
-              _buildReferAndEarnCard(appState),
-              const SizedBox(height: 20),
-            ],
+            // 9. REFER & EARN (Commented out for now)
+            // if (!appState.hasClaimedReferralReward) ...[
+            //   _buildReferAndEarnCard(appState),
+            //   const SizedBox(height: 20),
+            // ],
             // Bottom clearance for floating bottom navigation bar and mini cart
-            SizedBox(height: appState.cartCount > 0 ? 76 : 16),
+            Selector<AppState, int>(
+              selector: (_, s) => s.cartCount,
+              builder: (_, count, __) => SizedBox(height: count > 0 ? 76 : 16),
+            ),
           ],
         ),
       ),
     ),
-    if (appState.cartCount > 0)
-      Positioned(
-        left: 16,
-        right: 16,
-        bottom: 8,
-        child: InkWell(
-          onTap: () {
-            appState.setNavIndex(2); // Instantly switch to Cart tab
-          },
-          child: Container(
-            height: 52,
-            padding: const EdgeInsets.symmetric(horizontal: 16),
-            decoration: BoxDecoration(
-              color: AppColors.primary,
-              borderRadius: BorderRadius.circular(14),
-              boxShadow: [
-                BoxShadow(
-                  color: Colors.black.withOpacity(0.15),
-                  blurRadius: 10,
-                  offset: const Offset(0, 4),
-                ),
-              ],
-            ),
-            child: Row(
-              mainAxisAlignment: MainAxisAlignment.spaceBetween,
-              children: [
-                Row(
-                  children: [
-                    const Icon(
-                      Icons.shopping_bag_outlined,
-                      color: Colors.white,
-                      size: 20,
-                    ),
-                    const SizedBox(width: 10),
-                    Text(
-                      '${appState.cartCount} items | ₹${appState.cartSubtotal.toStringAsFixed(0)}',
-                      style: const TextStyle(
-                        color: Colors.white,
-                        fontWeight: FontWeight.bold,
-                        fontSize: 14,
+    Selector<AppState, (int, double)>(
+      selector: (_, s) => (s.cartCount, s.cartSubtotal),
+      builder: (context, cart, _) {
+        final count = cart.$1;
+        final subtotal = cart.$2;
+        if (count == 0) return const SizedBox.shrink();
+        return Positioned(
+          left: 16,
+          right: 16,
+          bottom: 8,
+          child: InkWell(
+            onTap: () => Provider.of<AppState>(context, listen: false).setNavIndex(2),
+            child: Container(
+              height: 52,
+              padding: const EdgeInsets.symmetric(horizontal: 16),
+              decoration: BoxDecoration(
+                color: AppColors.primary,
+                borderRadius: BorderRadius.circular(14),
+                boxShadow: [
+                  BoxShadow(
+                    color: Colors.black.withOpacity(0.15),
+                    blurRadius: 10,
+                    offset: const Offset(0, 4),
+                  ),
+                ],
+              ),
+              child: Row(
+                mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                children: [
+                  Row(
+                    children: [
+                      const Icon(Icons.shopping_bag_outlined, color: Colors.white, size: 20),
+                      const SizedBox(width: 10),
+                      Text(
+                        '$count items | ₹${subtotal.toStringAsFixed(0)}',
+                        style: const TextStyle(
+                          color: Colors.white,
+                          fontWeight: FontWeight.bold,
+                          fontSize: 14,
+                        ),
                       ),
-                    ),
-                  ],
-                ),
-                const Row(
-                  children: [
-                    Text(
-                      'View Cart',
-                      style: TextStyle(
-                        color: Colors.white,
-                        fontWeight: FontWeight.bold,
-                        fontSize: 14,
-                      ),
-                    ),
-                    SizedBox(width: 4),
-                    Icon(
-                      Icons.arrow_forward_ios_rounded,
-                      color: Colors.white,
-                      size: 12,
-                    ),
-                  ],
-                ),
-              ],
+                    ],
+                  ),
+                  const Row(
+                    children: [
+                      Text('View Cart', style: TextStyle(color: Colors.white, fontWeight: FontWeight.bold, fontSize: 14)),
+                      SizedBox(width: 4),
+                      Icon(Icons.arrow_forward_ios_rounded, color: Colors.white, size: 12),
+                    ],
+                  ),
+                ],
+              ),
             ),
           ),
-        ),
-      ),
+        );
+      },
+    ),
     ],
   ),
 );
@@ -1633,20 +1640,29 @@ class _HomeScreenState extends State<HomeScreen> with AutomaticKeepAliveClientMi
     AppState appState,
     Product product,
   ) {
-    final String activeUnit = appState.getProductSelectedUnit(product);
-    final int cartQty = appState.getProductQuantity(product.id, selectedUnit: activeUnit);
-    final bool inStock = appState.isProductInStock(product.id);
-    final prices = appState.getProductPriceForUnit(product, activeUnit);
-    final double activePrice = prices['price']!;
-    final double activeOriginalPrice = prices['originalPrice']!;
+    return Selector<AppState, (String, int, bool, bool)>(
+      selector: (_, s) {
+        final unit = s.getProductSelectedUnit(product);
+        return (
+          unit,
+          s.getProductQuantity(product.id, selectedUnit: unit),
+          s.isProductInStock(product.id, selectedUnit: unit),
+          s.isFavorite(product.id),
+        );
+      },
+      builder: (context, state, _) {
+        final String activeUnit = state.$1;
+        final int cartQty = state.$2;
+        final bool inStock = state.$3;
+        final prices = appState.getProductPriceForUnit(product, activeUnit);
+        final double activePrice = prices['price']!;
+        final double activeOriginalPrice = prices['originalPrice']!;
 
-    return GestureDetector(
+        return GestureDetector(
       onTap: () {
         Navigator.push(
           context,
-          MaterialPageRoute(
-            builder: (context) => ProductDetailScreen(product: product),
-          ),
+          smoothRoute(ProductDetailScreen(product: product)),
         );
       },
       child: Opacity(
@@ -1685,6 +1701,8 @@ class _HomeScreenState extends State<HomeScreen> with AutomaticKeepAliveClientMi
                     child: Center(
                       child: ProductImage(
                         imageUrl: product.imageUrl,
+                        width: 110,
+                        height: 85,
                         fit: BoxFit.cover, // WIDE AND COVER
                       ),
                     ),
@@ -1844,7 +1862,7 @@ class _HomeScreenState extends State<HomeScreen> with AutomaticKeepAliveClientMi
                         ),
                       ),
                       // Add / Quantity buttons
-                      !appState.isProductInStock(product.id)
+                      !inStock
                           ? Container(
                               padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 4),
                               decoration: BoxDecoration(
@@ -1863,14 +1881,20 @@ class _HomeScreenState extends State<HomeScreen> with AutomaticKeepAliveClientMi
                             )
                           : cartQty == 0
                               ? GestureDetector(
-                                  onTap: () => appState.addToCart(
-                                    product,
-                                    selectedUnit: activeUnit,
-                                    price: activePrice,
-                                    originalPrice: activeOriginalPrice,
-                                  ),
+                                  behavior: HitTestBehavior.opaque,
+                                  onTap: () {
+                                    final added = appState.addToCart(
+                                      product,
+                                      selectedUnit: activeUnit,
+                                      price: activePrice,
+                                      originalPrice: activeOriginalPrice,
+                                    );
+                                    if (added) {
+                                      CartFlyOverlay.fly(context, imageUrl: product.imageUrl);
+                                    }
+                                  },
                                   child: Container(
-                                    padding: const EdgeInsets.all(4),
+                                    padding: const EdgeInsets.all(5),
                                     decoration: BoxDecoration(
                                       color: const Color(0xFF2E7D32),
                                       borderRadius: BorderRadius.circular(6),
@@ -1879,7 +1903,7 @@ class _HomeScreenState extends State<HomeScreen> with AutomaticKeepAliveClientMi
                                   ),
                                 )
                               : Container(
-                                  padding: const EdgeInsets.symmetric(horizontal: 4, vertical: 2),
+                                  padding: const EdgeInsets.symmetric(horizontal: 2, vertical: 1),
                                   decoration: BoxDecoration(
                                     color: const Color(0xFF2E7D32),
                                     borderRadius: BorderRadius.circular(6),
@@ -1887,36 +1911,51 @@ class _HomeScreenState extends State<HomeScreen> with AutomaticKeepAliveClientMi
                                   child: Row(
                                     children: [
                                       GestureDetector(
+                                        behavior: HitTestBehavior.opaque,
                                         onTap: () => appState.removeFromCart(product, selectedUnit: activeUnit),
-                                        child: const Icon(Icons.remove, color: Colors.white, size: 10),
+                                        child: const Padding(
+                                          padding: EdgeInsets.symmetric(horizontal: 3, vertical: 3),
+                                          child: Icon(Icons.remove, color: Colors.white, size: 10),
+                                        ),
                                       ),
-                                      const SizedBox(width: 2),
                                       GestureDetector(
+                                        behavior: HitTestBehavior.opaque,
                                         onTap: () => _showQuantitySelector(context, appState, product, cartQty),
-                                        child: Row(
-                                          mainAxisSize: MainAxisSize.min,
-                                          children: [
-                                            Text(
-                                              '$cartQty',
-                                              style: const TextStyle(
-                                                color: Colors.white,
-                                                fontWeight: FontWeight.bold,
-                                                fontSize: 9.5,
+                                        child: Padding(
+                                          padding: const EdgeInsets.symmetric(horizontal: 1, vertical: 2),
+                                          child: Row(
+                                            mainAxisSize: MainAxisSize.min,
+                                            children: [
+                                              Text(
+                                                '$cartQty',
+                                                style: const TextStyle(
+                                                  color: Colors.white,
+                                                  fontWeight: FontWeight.bold,
+                                                  fontSize: 9.5,
+                                                ),
                                               ),
-                                            ),
-                                            const Icon(Icons.arrow_drop_down, color: Colors.white, size: 10),
-                                          ],
+                                              const Icon(Icons.arrow_drop_down, color: Colors.white, size: 10),
+                                            ],
+                                          ),
                                         ),
                                       ),
-                                      const SizedBox(width: 2),
                                       GestureDetector(
-                                        onTap: () => appState.addToCart(
-                                          product,
-                                          selectedUnit: activeUnit,
-                                          price: activePrice,
-                                          originalPrice: activeOriginalPrice,
+                                        behavior: HitTestBehavior.opaque,
+                                        onTap: () {
+                                          final added = appState.addToCart(
+                                            product,
+                                            selectedUnit: activeUnit,
+                                            price: activePrice,
+                                            originalPrice: activeOriginalPrice,
+                                          );
+                                          if (added) {
+                                            CartFlyOverlay.fly(context, imageUrl: product.imageUrl);
+                                          }
+                                        },
+                                        child: const Padding(
+                                          padding: EdgeInsets.symmetric(horizontal: 3, vertical: 3),
+                                          child: Icon(Icons.add, color: Colors.white, size: 10),
                                         ),
-                                        child: const Icon(Icons.add, color: Colors.white, size: 10),
                                       ),
                                     ],
                                   ),
@@ -1932,7 +1971,9 @@ class _HomeScreenState extends State<HomeScreen> with AutomaticKeepAliveClientMi
       ),
     ),
   );
-}
+      },
+    );
+  }
 
   Widget _buildCategoryPill({
     required String title,
@@ -2368,8 +2409,8 @@ class _HomeScreenState extends State<HomeScreen> with AutomaticKeepAliveClientMi
   }
 
   void _showQuantitySelector(BuildContext context, AppState appState, Product product, int currentQty) {
-    final int maxLimit = appState.getMaxLimitForProduct(product);
     final String activeUnit = appState.getProductSelectedUnit(product);
+    final int maxLimit = appState.getMaxLimitForProduct(product, selectedUnit: activeUnit);
     final prices = appState.getProductPriceForUnit(product, activeUnit);
     final double unitPrice = prices['price']!;
 
@@ -2395,7 +2436,7 @@ class _HomeScreenState extends State<HomeScreen> with AutomaticKeepAliveClientMi
               ),
               const SizedBox(height: 4),
               Text(
-                "Maximum order limit: $maxLimit packs ($activeUnit each)",
+                "Selected: $activeUnit  •  Max limit: $maxLimit",
                 style: const TextStyle(fontSize: 11, color: AppColors.textLight),
               ),
               const SizedBox(height: 12),
@@ -2413,7 +2454,7 @@ class _HomeScreenState extends State<HomeScreen> with AutomaticKeepAliveClientMi
                       dense: true,
                       contentPadding: const EdgeInsets.symmetric(vertical: 2),
                       title: Text(
-                        "$qty pack${qty > 1 ? 's' : ''}  •  ₹${qtyPrice.toStringAsFixed(0)}",
+                        "$qty × $activeUnit  •  ₹${qtyPrice.toStringAsFixed(0)}",
                         textAlign: TextAlign.center,
                         style: TextStyle(
                           fontWeight: isSelected ? FontWeight.bold : FontWeight.normal,
@@ -2763,11 +2804,115 @@ class _FlippablePromoCardState extends State<FlippablePromoCard>
   }
 }
 
+// Isolated banner slider — setState here never rebuilds HomeScreen
+class _BannerSlider extends StatefulWidget {
+  final void Function({String categoryName, String subCatName, bool organicOnly}) onCategoryOpen;
+  const _BannerSlider({required this.onCategoryOpen});
+
+  @override
+  State<_BannerSlider> createState() => _BannerSliderState();
+}
+
+class _BannerSliderState extends State<_BannerSlider> {
+  int _activeIndex = 0;
+  late final PageController _ctrl;
+  Timer? _autoSlideTimer;
+
+  static const _banners = [
+    ('assets/images/home_banner_1.jpg', 'Vegetables'),
+    ('assets/images/home_banner_2.jpg', 'Dairy'),
+    ('assets/images/home_banner_3.jpg', 'Fruits'),
+  ];
+
+  @override
+  void initState() {
+    super.initState();
+    _ctrl = PageController(viewportFraction: 0.94);
+    _startAutoSlide();
+  }
+
+  void _startAutoSlide() {
+    _autoSlideTimer?.cancel();
+    _autoSlideTimer = Timer.periodic(const Duration(seconds: 5), (_) {
+      if (!mounted || !_ctrl.hasClients) return;
+      final nextIndex = (_activeIndex + 1) % _banners.length;
+      _ctrl.animateToPage(
+        nextIndex,
+        duration: const Duration(milliseconds: 550),
+        curve: Curves.easeInOutCubic,
+      );
+    });
+  }
+
+  @override
+  void dispose() {
+    _autoSlideTimer?.cancel();
+    _ctrl.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return Column(
+      mainAxisSize: MainAxisSize.min,
+      children: [
+        AspectRatio(
+          aspectRatio: 2.0,
+          child: NotificationListener<ScrollNotification>(
+            onNotification: (notification) {
+              if (notification is ScrollStartNotification &&
+                  notification.dragDetails != null) {
+                // Reset the 5s timer when the user manually swipes
+                _startAutoSlide();
+              }
+              return false;
+            },
+            child: PageView.builder(
+              controller: _ctrl,
+              itemCount: _banners.length,
+              onPageChanged: (i) => setState(() => _activeIndex = i),
+              itemBuilder: (context, i) {
+                final banner = _banners[i];
+                return Padding(
+                  padding: const EdgeInsets.symmetric(horizontal: 4),
+                  child: ClipRRect(
+                    borderRadius: BorderRadius.circular(16),
+                    child: GestureDetector(
+                      onTap: () => widget.onCategoryOpen(categoryName: banner.$2),
+                      child: Image.asset(banner.$1, fit: BoxFit.fill),
+                    ),
+                  ),
+                );
+              },
+            ),
+          ),
+        ),
+        const SizedBox(height: 8),
+        Row(
+          mainAxisAlignment: MainAxisAlignment.center,
+          children: List.generate(_banners.length, (i) {
+            return AnimatedContainer(
+              duration: const Duration(milliseconds: 200),
+              height: 6,
+              width: _activeIndex == i ? 16 : 6,
+              margin: const EdgeInsets.symmetric(horizontal: 3),
+              decoration: BoxDecoration(
+                color: _activeIndex == i ? const Color(0xFF2E7D32) : Colors.grey.shade300,
+                borderRadius: BorderRadius.circular(3),
+              ),
+            );
+          }),
+        ),
+      ],
+    );
+  }
+}
+
 class HeaderWaveClipper extends CustomClipper<Path> {
   @override
   Path getClip(Size size) {
     var path = Path();
-    path.lineTo(0, size.height - 15); // Deeper curve
+    path.lineTo(0, size.height - 15);
     
     // Tight curvy wave shape at bottom
     var firstControlPoint = Offset(size.width * 0.25, size.height - 30);

@@ -19,26 +19,34 @@ class ProductVariant {
 }
 
 class ProductVariantOption {
+  final String id;
   final String unit;
   final double price;
   final double originalPrice;
+  final int stock;
 
   const ProductVariantOption({
+    this.id = '',
     required this.unit,
     required this.price,
     required this.originalPrice,
+    this.stock = 50,
   });
 
   Map<String, dynamic> toJson() => {
+    'id': id,
     'unit': unit,
     'price': price,
     'originalPrice': originalPrice,
+    'stock': stock,
   };
 
   factory ProductVariantOption.fromJson(Map<String, dynamic> json) => ProductVariantOption(
+    id: json['id'] ?? '',
     unit: json['unit'] ?? '',
     price: (json['price'] ?? 0.0).toDouble(),
     originalPrice: (json['originalPrice'] ?? 0.0).toDouble(),
+    stock: int.tryParse(json['stock']?.toString() ?? '50') ?? 50,
   );
 }
 
@@ -131,6 +139,7 @@ class Product {
 
 class CartItem {
   final Product product;
+  final String variantId;
   int quantity;
   final String selectedUnit;
   final double price;
@@ -138,16 +147,19 @@ class CartItem {
 
   CartItem({
     required this.product,
+    String? variantId,
     required this.quantity,
     String? selectedUnit,
     double? price,
     double? originalPrice,
-  })  : this.selectedUnit = selectedUnit ?? product.unit,
+  })  : this.variantId = (variantId != null && variantId.isNotEmpty) ? variantId : product.id,
+        this.selectedUnit = selectedUnit ?? product.unit,
         this.price = price ?? product.price,
         this.originalPrice = originalPrice ?? product.originalPrice;
 
   CartItem copyWith({
     Product? product,
+    String? variantId,
     int? quantity,
     String? selectedUnit,
     double? price,
@@ -155,6 +167,7 @@ class CartItem {
   }) {
     return CartItem(
       product: product ?? this.product,
+      variantId: variantId ?? this.variantId,
       quantity: quantity ?? this.quantity,
       selectedUnit: selectedUnit ?? this.selectedUnit,
       price: price ?? this.price,

@@ -8,6 +8,8 @@ import 'product_detail_screen.dart';
 import '../widgets/product_image.dart';
 import '../widgets/quantity_selector_sheet.dart';
 import '../services/supabase_service.dart';
+import '../utils/smooth_route.dart';
+import '../widgets/cart_fly_overlay.dart';
 
 class SearchScreen extends StatefulWidget {
   const SearchScreen({super.key});
@@ -113,9 +115,7 @@ class _SearchScreenState extends State<SearchScreen> {
     if (exactMatch != null) {
       Navigator.push(
         context,
-        MaterialPageRoute(
-          builder: (context) => ProductDetailScreen(product: exactMatch!),
-        ),
+        smoothRoute(ProductDetailScreen(product: exactMatch!)),
       );
     } else {
       setState(() {
@@ -593,9 +593,7 @@ class _SearchScreenState extends State<SearchScreen> {
                         }
                         Navigator.push(
                           context,
-                          MaterialPageRoute(
-                            builder: (context) => ProductDetailScreen(product: product),
-                          ),
+                          smoothRoute(ProductDetailScreen(product: product)),
                         );
                       },
                       child: Container(
@@ -731,12 +729,15 @@ class _SearchScreenState extends State<SearchScreen> {
                                         width: 72,
                                         child: OutlinedButton(
                                           onPressed: () {
-                                            appState.addToCart(
+                                            final added = appState.addToCart(
                                               product,
                                               selectedUnit: selectedUnit,
                                               price: activePrice,
                                               originalPrice: activeOriginalPrice,
                                             );
+                                            if (added) {
+                                              CartFlyOverlay.fly(context, imageUrl: product.imageUrl);
+                                            }
                                           },
                                           style: OutlinedButton.styleFrom(
                                             side: const BorderSide(color: AppColors.primary, width: 1.5),
@@ -762,6 +763,7 @@ class _SearchScreenState extends State<SearchScreen> {
                                         child: Row(
                                           children: [
                                             GestureDetector(
+                                              behavior: HitTestBehavior.opaque,
                                               onTap: () => appState.removeFromCart(product, selectedUnit: selectedUnit),
                                               child: const Padding(
                                                 padding: EdgeInsets.symmetric(horizontal: 8, vertical: 6),
@@ -769,6 +771,7 @@ class _SearchScreenState extends State<SearchScreen> {
                                               ),
                                             ),
                                             GestureDetector(
+                                              behavior: HitTestBehavior.opaque,
                                               onTap: () => showProductQuantitySelector(
                                                 context,
                                                 appState,
@@ -791,12 +794,18 @@ class _SearchScreenState extends State<SearchScreen> {
                                               ),
                                             ),
                                             GestureDetector(
-                                              onTap: () => appState.addToCart(
-                                                product,
-                                                selectedUnit: selectedUnit,
-                                                price: activePrice,
-                                                originalPrice: activeOriginalPrice,
-                                              ),
+                                              behavior: HitTestBehavior.opaque,
+                                              onTap: () {
+                                                final added = appState.addToCart(
+                                                  product,
+                                                  selectedUnit: selectedUnit,
+                                                  price: activePrice,
+                                                  originalPrice: activeOriginalPrice,
+                                                );
+                                                if (added) {
+                                                  CartFlyOverlay.fly(context, imageUrl: product.imageUrl);
+                                                }
+                                              },
                                               child: const Padding(
                                                 padding: EdgeInsets.symmetric(horizontal: 8, vertical: 6),
                                                 child: Icon(Icons.add, color: Colors.white, size: 14),

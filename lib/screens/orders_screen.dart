@@ -6,6 +6,7 @@ import '../models/models.dart';
 import '../widgets/invoice_sheet.dart';
 import 'order_tracking_screen.dart';
 import 'package:url_launcher/url_launcher.dart';
+import '../utils/smooth_route.dart';
 
 class OrdersScreen extends StatefulWidget {
   const OrdersScreen({super.key});
@@ -202,7 +203,7 @@ class _OrdersScreenState extends State<OrdersScreen> with SingleTickerProviderSt
                               onPressed: () {
                                 Navigator.push(
                                   context,
-                                  MaterialPageRoute(builder: (context) => OrderTrackingScreen(order: order)),
+                                  smoothRoute(OrderTrackingScreen(order: order)),
                                 );
                               },
                               style: ElevatedButton.styleFrom(

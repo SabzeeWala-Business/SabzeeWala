@@ -1,6 +1,5 @@
 import 'package:flutter/material.dart';
 import 'package:provider/provider.dart';
-import 'package:shimmer/shimmer.dart';
 import '../constants/colors.dart';
 import '../providers/app_state.dart';
 import '../models/models.dart';
@@ -9,6 +8,9 @@ import 'search_screen.dart';
 import '../widgets/product_image.dart';
 import '../widgets/quantity_selector_sheet.dart';
 import 'package:cached_network_image/cached_network_image.dart';
+import '../utils/smooth_route.dart';
+import '../widgets/cart_fly_overlay.dart';
+import '../widgets/category_themed_background.dart';
 
 class CategoryScreen extends StatefulWidget {
   const CategoryScreen({super.key});
@@ -17,8 +19,10 @@ class CategoryScreen extends StatefulWidget {
   State<CategoryScreen> createState() => _CategoryScreenState();
 }
 
-class _CategoryScreenState extends State<CategoryScreen> {
-  bool _isLoading = false;
+class _CategoryScreenState extends State<CategoryScreen>
+    with AutomaticKeepAliveClientMixin {
+  @override
+  bool get wantKeepAlive => true;
 
   Widget _buildUnitDropdown(Product product, AppState appState) {
     if (!appState.hasProductVariants(product)) {
@@ -67,7 +71,19 @@ class _CategoryScreenState extends State<CategoryScreen> {
 
   @override
   Widget build(BuildContext context) {
-    final appState = Provider.of<AppState>(context);
+    super.build(context);
+    final appState = context.read<AppState>();
+    context.select<AppState, (int, String, bool, int, int, int, bool)>(
+      (s) => (
+        s.selectedCategoryIndex,
+        s.selectedSubCategoryName,
+        s.isOrganicFilterOnly,
+        s.categories.length,
+        s.subCategories.length,
+        s.products.length,
+        s.isCatalogLoading,
+      ),
+    );
     final categoriesList = appState.categories;
     final selectedCategoryIndex = appState.selectedCategoryIndex;
     final int safeIndex = (selectedCategoryIndex >= 0 && selectedCategoryIndex < categoriesList.length)
@@ -154,7 +170,7 @@ class _CategoryScreenState extends State<CategoryScreen> {
             onPressed: () {
               Navigator.push(
                 context,
-                MaterialPageRoute(builder: (context) => const SearchScreen()),
+                smoothRoute(const SearchScreen()),
               );
             },
           ),
@@ -179,16 +195,6 @@ class _CategoryScreenState extends State<CategoryScreen> {
                 return GestureDetector(
                   onTap: () {
                     appState.setSelectedCategoryIndex(index);
-                    setState(() {
-                      _isLoading = true;
-                    });
-                    Future.delayed(const Duration(milliseconds: 300), () {
-                      if (mounted) {
-                        setState(() {
-                          _isLoading = false;
-                        });
-                      }
-                    });
                   },
                   child: Container(
                     color: isSelected ? Colors.white : Colors.transparent,
@@ -280,9 +286,11 @@ class _CategoryScreenState extends State<CategoryScreen> {
 
           // 2. RIGHT PRODUCTS GRID PANE
           Expanded(
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.stretch,
-              children: [
+            child: CategoryThemedBackground(
+              categoryName: currentCategoryName,
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: [
                 // Filters Header Row
                 Padding(
                   padding: const EdgeInsets.symmetric(horizontal: 8.0, vertical: 8.0),
@@ -352,9 +360,7 @@ class _CategoryScreenState extends State<CategoryScreen> {
 
                 // Grid View of Products
                 Expanded(
-                  child: _isLoading
-                      ? _buildShimmerGrid()
-                      : displayedProducts.isEmpty
+                  child: displayedProducts.isEmpty
                       ? Center(
                           child: Padding(
                             padding: const EdgeInsets.all(16.0),
@@ -368,6 +374,8 @@ class _CategoryScreenState extends State<CategoryScreen> {
                           ),
                         )
                       : GridView.builder(
+                          cacheExtent: 400,
+                          physics: const BouncingScrollPhysics(),
                           padding: const EdgeInsets.only(
                             left: 8,
                             right: 8,
@@ -384,28 +392,34 @@ class _CategoryScreenState extends State<CategoryScreen> {
                               ),
                           itemBuilder: (context, index) {
                             final product = displayedProducts[index];
-                            final selectedUnit = appState.getProductSelectedUnit(product);
-                            final prices = appState.getProductPriceForUnit(product, selectedUnit);
-                            final double activePrice = prices['price']!;
-                            final double activeOriginalPrice = prices['originalPrice']!;
-                            final int cartQty = appState.getProductQuantity(
-                              product.id,
-                              selectedUnit: selectedUnit,
-                            );
-                            
-                            int discountPercent = 0;
-                            if (activeOriginalPrice > 0 && activePrice < activeOriginalPrice) {
-                              discountPercent = (((activeOriginalPrice - activePrice) / activeOriginalPrice) * 100).round();
-                            }
+                            return Selector<AppState, (String, int, bool, bool)>(
+                              selector: (_, s) {
+                                final unit = s.getProductSelectedUnit(product);
+                                return (
+                                  unit,
+                                  s.getProductQuantity(product.id, selectedUnit: unit),
+                                  s.isProductInStock(product.id, selectedUnit: unit),
+                                  s.isFavorite(product.id),
+                                );
+                              },
+                              builder: (context, state, _) {
+                                final selectedUnit = state.$1;
+                                final int cartQty = state.$2;
+                                final bool inStock = state.$3;
+                                final prices = appState.getProductPriceForUnit(product, selectedUnit);
+                                final double activePrice = prices['price']!;
+                                final double activeOriginalPrice = prices['originalPrice']!;
+                                
+                                int discountPercent = 0;
+                                if (activeOriginalPrice > 0 && activePrice < activeOriginalPrice) {
+                                  discountPercent = (((activeOriginalPrice - activePrice) / activeOriginalPrice) * 100).round();
+                                }
 
-                            return GestureDetector(
+                                return GestureDetector(
                               onTap: () {
                                 Navigator.push(
                                   context,
-                                  MaterialPageRoute(
-                                    builder: (context) =>
-                                        ProductDetailScreen(product: product),
-                                  ),
+                                  smoothRoute(ProductDetailScreen(product: product)),
                                 );
                               },
                               child: Container(
@@ -447,6 +461,8 @@ class _CategoryScreenState extends State<CategoryScreen> {
                                                 ),
                                                 child: ProductImage(
                                                   imageUrl: product.imageUrl,
+                                                  width: 110,
+                                                  height: 110,
                                                   fit: BoxFit.contain,
                                                 ),
                                               ),
@@ -677,7 +693,7 @@ class _CategoryScreenState extends State<CategoryScreen> {
                                         right: 10,
                                         bottom: 10,
                                       ),
-                                      child: !appState.isProductInStock(product.id)
+                                      child: !inStock
                                           ? Container(
                                               width: double.infinity,
                                               height: 36,
@@ -699,12 +715,15 @@ class _CategoryScreenState extends State<CategoryScreen> {
                                           : cartQty == 0
                                               ? ElevatedButton(
                                                   onPressed: () {
-                                                    appState.addToCart(
+                                                    final added = appState.addToCart(
                                                       product,
                                                       selectedUnit: selectedUnit,
                                                       price: activePrice,
                                                       originalPrice: activeOriginalPrice,
                                                     );
+                                                    if (added) {
+                                                      CartFlyOverlay.fly(context, imageUrl: product.imageUrl);
+                                                    }
                                                   },
                                               style: ElevatedButton.styleFrom(
                                                 backgroundColor:
@@ -776,7 +795,7 @@ class _CategoryScreenState extends State<CategoryScreen> {
                                                            mainAxisSize: MainAxisSize.min,
                                                            children: [
                                                              Text(
-                                                               '',
+                                                               '$cartQty',
                                                                style: const TextStyle(
                                                                  color: Colors.white,
                                                                  fontWeight: FontWeight.bold,
@@ -789,12 +808,17 @@ class _CategoryScreenState extends State<CategoryScreen> {
                                                        ),
                                                      ),
                                                      InkWell(
-                                                       onTap: () => appState.addToCart(
-                                                         product,
-                                                         selectedUnit: selectedUnit,
-                                                         price: activePrice,
-                                                         originalPrice: activeOriginalPrice,
-                                                       ),
+                                                       onTap: () {
+                                                         final added = appState.addToCart(
+                                                           product,
+                                                           selectedUnit: selectedUnit,
+                                                           price: activePrice,
+                                                           originalPrice: activeOriginalPrice,
+                                                         );
+                                                         if (added) {
+                                                           CartFlyOverlay.fly(context, imageUrl: product.imageUrl);
+                                                         }
+                                                       },
                                                        borderRadius: const BorderRadius.only(
                                                          topRight: Radius.circular(10),
                                                          bottomRight: Radius.circular(10),
@@ -813,10 +837,13 @@ class _CategoryScreenState extends State<CategoryScreen> {
                                 ),
                               ),
                             );
+                              },
+                            );
                           },
                         ),
                 ),
               ],
+            ),
             ),
           ),
         ],
@@ -825,81 +852,4 @@ class _CategoryScreenState extends State<CategoryScreen> {
   );
 }
 
-  Widget _buildShimmerGrid() {
-    return GridView.builder(
-      padding: const EdgeInsets.only(left: 12, right: 12, bottom: 16),
-      itemCount: 6,
-      gridDelegate: const SliverGridDelegateWithFixedCrossAxisCount(
-        crossAxisCount: 2,
-        crossAxisSpacing: 10,
-        mainAxisSpacing: 10,
-        childAspectRatio: 0.50,
-      ),
-      itemBuilder: (context, index) {
-        return Shimmer.fromColors(
-          baseColor: Colors.grey.shade200,
-          highlightColor: Colors.grey.shade100,
-          child: Container(
-            decoration: BoxDecoration(
-              color: Colors.white,
-              borderRadius: BorderRadius.circular(16),
-              border: Border.all(color: Colors.grey.shade200),
-            ),
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.stretch,
-              children: [
-                Expanded(
-                  child: Container(
-                    margin: const EdgeInsets.all(8),
-                    decoration: BoxDecoration(
-                      color: Colors.grey.shade200,
-                      borderRadius: BorderRadius.circular(12),
-                    ),
-                  ),
-                ),
-                Padding(
-                  padding: const EdgeInsets.symmetric(horizontal: 10),
-                  child: Column(
-                    crossAxisAlignment: CrossAxisAlignment.start,
-                    children: [
-                      Container(
-                        height: 12,
-                        width: 80,
-                        color: Colors.grey.shade200,
-                      ),
-                      const SizedBox(height: 6),
-                      Container(
-                        height: 10,
-                        width: 40,
-                        color: Colors.grey.shade200,
-                      ),
-                      const SizedBox(height: 12),
-                      Container(
-                        height: 14,
-                        width: 50,
-                        color: Colors.grey.shade200,
-                      ),
-                    ],
-                  ),
-                ),
-                const SizedBox(height: 10),
-                Container(
-                  height: 32,
-                  margin: const EdgeInsets.only(
-                    left: 10,
-                    right: 10,
-                    bottom: 10,
-                  ),
-                  decoration: BoxDecoration(
-                    color: Colors.grey.shade200,
-                    borderRadius: BorderRadius.circular(8),
-                  ),
-                ),
-              ],
-            ),
-          ),
-        );
-      },
-    );
-  }
 }

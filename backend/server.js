@@ -2,6 +2,7 @@ const express = require('express');
 const cors = require('cors');
 const axios = require('axios');
 const jwt = require('jsonwebtoken');
+const crypto = require('crypto');
 const path = require('path');
 const fs = require('fs');
 const admin = require('firebase-admin');
@@ -10,7 +11,16 @@ require('dotenv').config();
 
 const app = express();
 app.use(cors());
-app.use(express.json());
+app.use(
+  express.json({
+    verify: (req, _res, buf) => {
+      // Preserve exact raw body bytes only for Cashfree webhook HMAC verification
+      if (req.originalUrl && req.originalUrl.startsWith('/api/cashfree/webhook')) {
+        req.rawBody = buf.toString('utf8');
+      }
+    },
+  })
+);
 
 // Initialize Supabase Client
 const SUPABASE_URL = process.env.SUPABASE_URL || 'https://mhqyaqvnlurqamojelae.supabase.co';
@@ -691,76 +701,164 @@ app.post('/api/cashfree/create-order', async (req, res) => {
 });
 
 /**
- * GET /api/cashfree/order-status/:orderId
- * Fetches order payment status directly from Cashfree
+ * Build deduplicated phone/ID variants (raw, digits, 10-digit, 91+10, +91+10) for Supabase lookups
  */
+function buildWalletUserCandidates(userId) {
+  const raw = String(userId || '').trim();
+  if (!raw) {
+    return { raw: '', digits: '', last10: '', candidates: [], isUuid: false };
+  }
+  const digits = raw.replace(/\D/g, '');
+  const last10 = digits.length >= 10 ? digits.slice(-10) : digits;
+  const phone91 = last10.length === 10 ? `91${last10}` : '';
+  const plus91 = last10.length === 10 ? `+91${last10}` : '';
+  const candidates = Array.from(new Set([raw, digits, last10, phone91, plus91].filter(Boolean)));
+  const isUuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(raw);
+  return { raw, digits, last10, phone91, plus91, candidates, isUuid };
+}
+
+/**
+ * Safely find a user row across UUID, 10-digit, and 91-prefixed formats without PostgREST .or()/.maybeSingle() errors
+ */
+async function findWalletUser(userId) {
+  const { raw, candidates, isUuid } = buildWalletUserCandidates(userId);
+  if (!candidates.length) return null;
+
+  const selectCols = 'id, wallet_balance, fcm_token, full_name, mobile';
+
+  // 1. Exact ID match first (skip non-UUID candidates safely if id column is uuid)
+  try {
+    const idQuery = isUuid
+      ? supabase.from('users').select(selectCols).eq('id', raw).limit(1)
+      : supabase.from('users').select(selectCols).in('id', candidates).limit(1);
+    const { data: idRows, error: idErr } = await idQuery;
+    if (!idErr && Array.isArray(idRows) && idRows.length > 0) {
+      return idRows[0];
+    }
+  } catch (err) {
+    console.warn('[Wallet] ID lookup fallback:', err.message);
+  }
+
+  // 2. Mobile match across all normalized phone variants
+  try {
+    const { data: mobileRows, error: mobileErr } = await supabase
+      .from('users')
+      .select(selectCols)
+      .in('mobile', candidates)
+      .limit(1);
+    if (!mobileErr && Array.isArray(mobileRows) && mobileRows.length > 0) {
+      return mobileRows[0];
+    }
+    if (mobileErr) {
+      console.warn('[Wallet] Mobile lookup warning:', mobileErr.message);
+    }
+  } catch (err) {
+    console.warn('[Wallet] Mobile lookup error:', err.message);
+  }
+
+  return null;
+}
+
 /**
  * Safely credit a user's wallet in Supabase and record transaction (Idempotent)
  */
-async function creditUserWallet({ userId, amount, orderId, description }) {
-  if (!userId || !amount || Number(amount) <= 0) {
+async function creditUserWallet({ userId, amount, orderId, description, customerName, customerPhone }) {
+  const numericAmount = Number(amount);
+  if (!userId || !Number.isFinite(numericAmount) || numericAmount <= 0) {
     throw new Error('Invalid userId or amount');
   }
 
-  const cleanPhone = String(userId).replace(/\D/g, '');
-  const last10 = cleanPhone.slice(-10);
+  const primaryLookup = await findWalletUser(userId);
+  const existingUser = primaryLookup || (customerPhone ? await findWalletUser(customerPhone) : null);
 
   // 1. Check idempotency: If this orderId was already credited, skip duplicate
   if (orderId) {
-    const { data: existingTx } = await supabase
+    const { data: existingTxRows, error: idempErr } = await supabase
       .from('wallet_transactions')
       .select('id, amount')
       .ilike('description', `%${orderId}%`)
-      .maybeSingle();
+      .limit(1);
 
+    if (idempErr) {
+      console.warn('[Wallet] Idempotency lookup warning:', idempErr.message);
+    }
+
+    const existingTx = Array.isArray(existingTxRows) ? existingTxRows[0] : null;
     if (existingTx) {
       console.log(`[Wallet] Order ${orderId} already credited (Tx: ${existingTx.id}). Skipping duplicate credit.`);
-      const { data: u } = await supabase
-        .from('users')
-        .select('wallet_balance')
-        .or(`id.eq.${userId},mobile.eq.${userId},id.eq.${cleanPhone},mobile.eq.${cleanPhone},id.eq.${last10},mobile.eq.${last10}`)
-        .maybeSingle();
       return {
         alreadyProcessed: true,
-        newBalance: Number(u?.wallet_balance || 0),
-        amountCredited: Number(existingTx.amount || amount),
+        newBalance: Number(existingUser?.wallet_balance || 0),
+        amountCredited: Number(existingTx.amount || numericAmount),
       };
     }
   }
 
-  // 2. Fetch current user from Supabase
-  const { data: user, error: userErr } = await supabase
-    .from('users')
-    .select('id, wallet_balance, fcm_token, full_name, mobile')
-    .or(`id.eq.${userId},mobile.eq.${userId},id.eq.${cleanPhone},mobile.eq.${cleanPhone},id.eq.${last10},mobile.eq.${last10}`)
-    .maybeSingle();
+  // 2. Compute next balance and update existing user OR create missing user row cleanly
+  const currentBalance = Number(existingUser?.wallet_balance || 0);
+  const nextBalance = Number((currentBalance + numericAmount).toFixed(2));
+  let targetId = existingUser?.id || null;
 
-  if (userErr) {
-    console.warn('[Wallet] User lookup warning:', userErr.message);
+  if (existingUser) {
+    const { data: updatedRows, error: updateErr } = await supabase
+      .from('users')
+      .update({ wallet_balance: nextBalance })
+      .eq('id', existingUser.id)
+      .select('id, wallet_balance');
+
+    if (updateErr || !updatedRows || updatedRows.length === 0) {
+      const reason = updateErr?.message || 'Matched user row was not updated (0 rows affected)';
+      console.error('[Wallet] Update balance error:', reason);
+      throw new Error(`Failed to update user wallet balance: ${reason}`);
+    }
+    targetId = updatedRows[0].id;
+  } else {
+    const { raw, last10, isUuid } = buildWalletUserCandidates(customerPhone || userId);
+    const mobileVal = last10 || raw;
+    const candidateId = isUuid ? raw : (last10 || raw);
+    const newUserPayload = {
+      id: candidateId,
+      mobile: mobileVal,
+      full_name: customerName || 'Sabzee Customer',
+      wallet_balance: nextBalance,
+      status: 'active',
+    };
+
+    const { data: upsertedRows, error: upsertErr } = await supabase
+      .from('users')
+      .upsert(newUserPayload, { onConflict: 'id' })
+      .select('id, wallet_balance');
+
+    if (!upsertErr && upsertedRows && upsertedRows.length > 0) {
+      targetId = upsertedRows[0].id;
+    } else {
+      // Fallback if users.id is DB-generated UUID
+      const { data: insertedRows, error: insertErr } = await supabase
+        .from('users')
+        .insert({
+          mobile: mobileVal,
+          full_name: customerName || 'Sabzee Customer',
+          wallet_balance: nextBalance,
+          status: 'active',
+        })
+        .select('id, wallet_balance');
+
+      if (insertErr || !insertedRows || insertedRows.length === 0) {
+        const reason = insertErr?.message || upsertErr?.message || 'Could not create wallet user record';
+        console.error('[Wallet] Create user error:', reason);
+        throw new Error(`Failed to create user wallet record: ${reason}`);
+      }
+      targetId = insertedRows[0].id;
+    }
   }
 
-  const targetId = user?.id || (cleanPhone.length >= 10 ? cleanPhone : userId);
-  const currentBalance = Number(user?.wallet_balance || 0);
-  const nextBalance = Number((currentBalance + Number(amount)).toFixed(2));
-
-  // 3. Update users table with new balance
-  const { error: updateErr } = await supabase
-    .from('users')
-    .update({ wallet_balance: nextBalance })
-    .eq('id', targetId);
-
-  if (updateErr) {
-    console.error('[Wallet] Update balance error:', updateErr.message);
-    throw new Error(`Failed to update user wallet balance: ${updateErr.message}`);
-  }
-
-  // 4. Insert log into wallet_transactions
+  // 3. Insert log into wallet_transactions
   const txDesc = description || `Added cash to wallet via Cashfree (${orderId || 'direct'})`;
   const { data: txRow, error: txErr } = await supabase
     .from('wallet_transactions')
     .insert({
       user_id: targetId,
-      amount: Number(amount),
+      amount: numericAmount,
       type: 'deposit',
       description: txDesc,
       status: 'completed',
@@ -772,14 +870,14 @@ async function creditUserWallet({ userId, amount, orderId, description }) {
     console.error('[Wallet] Insert transaction record error:', txErr.message);
   }
 
-  // 5. Send real-time Push Notification via FCM if token is present
-  if (firebaseAdmin && user?.fcm_token) {
+  // 4. Send real-time Push Notification via FCM if token is present
+  if (firebaseAdmin && existingUser?.fcm_token) {
     try {
       await admin.messaging().send({
-        token: user.fcm_token,
+        token: existingUser.fcm_token,
         notification: {
           title: 'Wallet Recharged! 💰',
-          body: `₹${Number(amount).toFixed(0)} has been successfully credited to your Sabzee Wallet.`,
+          body: `₹${numericAmount.toFixed(0)} has been successfully credited to your Sabzee Wallet.`,
         },
         data: {
           screen: 'wallet',
@@ -802,7 +900,8 @@ async function creditUserWallet({ userId, amount, orderId, description }) {
   return {
     alreadyProcessed: false,
     newBalance: nextBalance,
-    amountCredited: Number(amount),
+    amountCredited: numericAmount,
+    userId: targetId,
     transaction: txRow,
   };
 }
@@ -926,7 +1025,9 @@ app.post('/api/wallet/verify-order', async (req, res) => {
     }
 
     const orderAmount = Number(data.order_amount || 0);
-    const targetUser = userId || data.order_tags?.user_id || data.customer_details?.customer_phone;
+    const customerPhone = data.customer_details?.customer_phone;
+    const customerName = data.customer_details?.customer_name;
+    const targetUser = userId || data.order_tags?.user_id || customerPhone;
 
     if (!targetUser) {
       return res.status(400).json({ error: 'Unable to identify user for this order.' });
@@ -936,7 +1037,9 @@ app.post('/api/wallet/verify-order', async (req, res) => {
       userId: targetUser,
       amount: orderAmount,
       orderId: orderId,
-      description: `Added cash to wallet via Cashfree (Order #${orderId.slice(-8)})`,
+      description: `Added cash to wallet via Cashfree (Order #${orderId})`,
+      customerName,
+      customerPhone,
     });
 
     return res.json({
@@ -964,27 +1067,29 @@ app.post('/api/wallet/verify-order', async (req, res) => {
 app.get('/api/wallet/balance/:userId', async (req, res) => {
   try {
     const { userId } = req.params;
-    const cleanPhone = String(userId).replace(/\D/g, '');
-    const last10 = cleanPhone.slice(-10);
+    const { candidates } = buildWalletUserCandidates(userId);
+    const user = await findWalletUser(userId);
 
-    const { data: user } = await supabase
-      .from('users')
-      .select('id, wallet_balance')
-      .or(`id.eq.${userId},mobile.eq.${userId},id.eq.${cleanPhone},mobile.eq.${cleanPhone},id.eq.${last10},mobile.eq.${last10}`)
-      .maybeSingle();
-
-    const currentId = user?.id || userId;
-    const { data: txRows } = await supabase
-      .from('wallet_transactions')
-      .select('*')
-      .or(`user_id.eq.${currentId},user_id.eq.${cleanPhone},user_id.eq.${last10}`)
-      .order('created_at', { ascending: false })
-      .limit(30);
+    const txUserIds = Array.from(new Set([user?.id, ...candidates].filter(Boolean)));
+    let txRows = [];
+    if (txUserIds.length > 0) {
+      const { data, error: txErr } = await supabase
+        .from('wallet_transactions')
+        .select('*')
+        .in('user_id', txUserIds)
+        .order('created_at', { ascending: false })
+        .limit(30);
+      if (txErr) {
+        console.warn('[Wallet] Transactions lookup warning:', txErr.message);
+      } else {
+        txRows = data || [];
+      }
+    }
 
     return res.json({
       success: true,
       balance: Number(user?.wallet_balance || 0),
-      transactions: txRows || [],
+      transactions: txRows,
     });
   } catch (error) {
     return res.status(500).json({ error: error.message });
@@ -1058,11 +1163,48 @@ app.get('/api/cashfree/order-status/:orderId', async (req, res) => {
 });
 
 /**
+ * Verify Cashfree x-webhook-signature using HMAC-SHA256(timestamp + rawBody)
+ */
+function verifyCashfreeWebhookSignature(req, secretKey = CASHFREE_SECRET_KEY) {
+  if (!secretKey) {
+    return { valid: false, reason: 'Cashfree secret key is not configured on server' };
+  }
+  const signature = req.get('x-webhook-signature');
+  const timestamp = req.get('x-webhook-timestamp');
+  const rawBody = req.rawBody;
+
+  if (!signature || !timestamp || typeof rawBody !== 'string') {
+    return { valid: false, reason: 'Missing Cashfree webhook signature headers or raw body' };
+  }
+
+  const expected = crypto
+    .createHmac('sha256', secretKey)
+    .update(`${timestamp}${rawBody}`)
+    .digest('base64');
+
+  const sigBuf = Buffer.from(String(signature), 'utf8');
+  const expBuf = Buffer.from(expected, 'utf8');
+  if (sigBuf.length !== expBuf.length) {
+    return { valid: false, reason: 'Invalid webhook signature' };
+  }
+
+  return crypto.timingSafeEqual(sigBuf, expBuf)
+    ? { valid: true }
+    : { valid: false, reason: 'Invalid webhook signature' };
+}
+
+/**
  * POST /api/cashfree/webhook
- * Cashfree Server-to-Server Webhook handler
+ * Cashfree Server-to-Server Webhook handler (HMAC-SHA256 signature verified)
  */
 app.post('/api/cashfree/webhook', async (req, res) => {
   try {
+    const sigCheck = verifyCashfreeWebhookSignature(req);
+    if (!sigCheck.valid) {
+      console.warn('[Cashfree Webhook] Rejected unauthorized request:', sigCheck.reason);
+      return res.status(401).json({ error: sigCheck.reason });
+    }
+
     const event = req.body || {};
     console.log('[Cashfree Webhook]:', JSON.stringify(event));
 
@@ -1076,15 +1218,22 @@ app.post('/api/cashfree/webhook', async (req, res) => {
       if (orderId) {
         if (orderId.startsWith('WLT_') || orderId.startsWith('WALLET_')) {
           const orderAmount = Number(event.data?.order?.order_amount || event.data?.payment?.payment_amount || 0);
-          const targetUser = event.data?.order?.order_tags?.user_id ||
-                             event.data?.customer_details?.customer_phone;
+          const customerPhone =
+            event.data?.customer_details?.customer_phone ||
+            event.data?.order?.customer_details?.customer_phone;
+          const customerName =
+            event.data?.customer_details?.customer_name ||
+            event.data?.order?.customer_details?.customer_name;
+          const targetUser = event.data?.order?.order_tags?.user_id || customerPhone;
           if (targetUser && orderAmount > 0) {
             try {
               await creditUserWallet({
                 userId: targetUser,
                 amount: orderAmount,
                 orderId,
-                description: `Added cash to wallet via Cashfree Webhook (Order #${orderId.slice(-8)})`,
+                description: `Added cash to wallet via Cashfree Webhook (Order #${orderId})`,
+                customerName,
+                customerPhone,
               });
               console.log(`[Cashfree Webhook] Credited ₹${orderAmount} to wallet for user ${targetUser}`);
             } catch (wErr) {

@@ -1,4 +1,5 @@
 import 'package:flutter/material.dart';
+import '../utils/smooth_route.dart';
 import 'package:provider/provider.dart';
 import '../constants/colors.dart';
 import '../providers/app_state.dart';
@@ -255,7 +256,7 @@ class ProfileScreen extends StatelessWidget {
                                       onTap: () {
                                         Navigator.push(
                                           context,
-                                          MaterialPageRoute(builder: (context) => const AddressScreen()),
+                                          smoothRoute(const AddressScreen()),
                                         );
                                       },
                                       child: const Text(
@@ -314,7 +315,7 @@ class ProfileScreen extends StatelessWidget {
               onTap: () {
                 Navigator.push(
                   context,
-                  MaterialPageRoute(builder: (context) => const OrdersScreen()),
+                  smoothRoute(const OrdersScreen()),
                 );
               },
             ),
@@ -326,7 +327,7 @@ class ProfileScreen extends StatelessWidget {
               onTap: () {
                 Navigator.push(
                   context,
-                  MaterialPageRoute(builder: (context) => const WalletScreen()),
+                  smoothRoute(const WalletScreen()),
                 );
               },
             ),
@@ -338,7 +339,7 @@ class ProfileScreen extends StatelessWidget {
               onTap: () {
                 Navigator.push(
                   context,
-                  MaterialPageRoute(builder: (context) => const FavoritesScreen()),
+                  smoothRoute(const FavoritesScreen()),
                 );
               },
             ),
@@ -349,13 +350,14 @@ class ProfileScreen extends StatelessWidget {
               iconBgColor: const Color(0xFFFFF3E0),
               onTap: () => _showCouponsSheet(context),
             ),
-            _buildOptionTile(
-              icon: Icons.share_outlined,
-              title: 'Refer & Earn',
-              iconColor: const Color(0xFF9C27B0),
-              iconBgColor: const Color(0xFFF3E5F5),
-              onTap: () => _showReferEarnDialog(context),
-            ),
+            // Refer & Earn (Commented out for now)
+            // _buildOptionTile(
+            //   icon: Icons.share_outlined,
+            //   title: 'Refer & Earn',
+            //   iconColor: const Color(0xFF9C27B0),
+            //   iconBgColor: const Color(0xFFF3E5F5),
+            //   onTap: () => _showReferEarnDialog(context),
+            // ),
             _buildOptionTile(
               icon: Icons.help_outline_outlined,
               title: 'Help & Support',

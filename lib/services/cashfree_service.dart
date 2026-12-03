@@ -282,7 +282,7 @@ class CashfreeService {
                 'customerEmail': customerEmail ?? 'customer@sabzeewala.com',
               }),
             )
-            .timeout(const Duration(seconds: 20));
+            .timeout(const Duration(seconds: 30));
 
         final data = jsonDecode(response.body);
         if (response.statusCode == 200 && data['success'] == true) {
@@ -309,86 +309,145 @@ class CashfreeService {
     );
   }
 
-  /// Verify wallet payment with backend / Cashfree API
+  /// Verify wallet payment with backend / Cashfree API (handles Render cold starts cleanly)
   Future<Map<String, dynamic>> verifyWalletPayment({
     required String orderId,
     required String userId,
     String? customBackendUrl,
+    http.Client? httpClient,
+    Duration retryDelay = const Duration(seconds: 2),
   }) async {
     final String activeBackend = customBackendUrl ?? cloudBackendUrl ?? backendBaseUrl;
+    final client = httpClient ?? http.Client();
+    final bool shouldCloseClient = httpClient == null;
+    bool hadTransientBackendError = false;
 
-    // 1. Try Backend verification endpoint (/api/wallet/verify-order)
-    if (activeBackend.isNotEmpty) {
-      try {
-        final String url = '${activeBackend.replaceAll(RegExp(r'/+$'), '')}/api/wallet/verify-order';
-        debugPrint('[Cashfree Wallet] Verifying order on backend: $url');
-        final response = await http
-            .post(
-              Uri.parse(url),
-              headers: {'Content-Type': 'application/json'},
-              body: jsonEncode({
-                'orderId': orderId,
-                'userId': userId,
-              }),
-            )
-            .timeout(const Duration(seconds: 6));
-
-        final data = jsonDecode(response.body);
-        if (response.statusCode == 200 && data['success'] == true) {
-          debugPrint('[Cashfree Wallet] Verified on backend! New balance: ${data['newBalance']}');
-          return {
-            'success': true,
-            'amountAdded': (data['amountAdded'] as num?)?.toDouble() ?? 0.0,
-            'newBalance': (data['newBalance'] as num?)?.toDouble(),
-            'alreadyProcessed': data['alreadyProcessed'] == true,
-            'message': data['message'] ?? 'Wallet credited successfully',
-          };
-        } else if (response.statusCode == 400 && data['orderStatus'] != null) {
-          return {
-            'success': false,
-            'orderStatus': data['orderStatus'],
-            'message': data['message'] ?? 'Payment was not completed.',
-          };
-        }
-      } catch (e) {
-        debugPrint('[Cashfree Wallet] Backend verify error: $e. Checking direct gateway status.');
-      }
-    }
-
-    // 2. Direct Cashfree verification fallback
     try {
+      // 1. Try Backend verification endpoint (/api/wallet/verify-order) with cold-start retry
+      if (activeBackend.isNotEmpty) {
+        final String url = '${activeBackend.replaceAll(RegExp(r'/+$'), '')}/api/wallet/verify-order';
+        const int maxAttempts = 3;
+
+        for (int attempt = 1; attempt <= maxAttempts; attempt++) {
+          try {
+            debugPrint('[Cashfree Wallet] Verifying order on backend (attempt $attempt/$maxAttempts): $url');
+            final response = await client
+                .post(
+                  Uri.parse(url),
+                  headers: {'Content-Type': 'application/json'},
+                  body: jsonEncode({
+                    'orderId': orderId,
+                    'userId': userId,
+                  }),
+                )
+                .timeout(const Duration(seconds: 25));
+
+            Map<String, dynamic> data = {};
+            try {
+              final decoded = jsonDecode(response.body);
+              if (decoded is Map<String, dynamic>) {
+                data = decoded;
+              }
+            } catch (_) {}
+
+            if (response.statusCode == 200 && data['success'] == true) {
+              debugPrint('[Cashfree Wallet] Verified on backend! New balance: ${data['newBalance']}');
+              return {
+                'success': true,
+                'amountAdded': (data['amountAdded'] as num?)?.toDouble() ?? 0.0,
+                'newBalance': (data['newBalance'] as num?)?.toDouble(),
+                'alreadyProcessed': data['alreadyProcessed'] == true,
+                'message': data['message'] ?? 'Wallet credited successfully',
+              };
+            }
+
+            if (response.statusCode == 400 && data['orderStatus'] != null) {
+              final String orderStatus = data['orderStatus'].toString().toUpperCase();
+              // ACTIVE means UPI settlement may still be propagating right after SDK callback
+              if (orderStatus == 'ACTIVE' && attempt < maxAttempts) {
+                hadTransientBackendError = true;
+                if (retryDelay > Duration.zero) {
+                  await Future.delayed(retryDelay);
+                }
+                continue;
+              }
+              return {
+                'success': false,
+                'orderStatus': orderStatus,
+                'transientError': orderStatus == 'ACTIVE',
+                'message': data['message'] ?? 'Payment was not completed.',
+              };
+            }
+
+            if (response.statusCode >= 500 && attempt < maxAttempts) {
+              hadTransientBackendError = true;
+              if (retryDelay > Duration.zero) {
+                await Future.delayed(retryDelay * attempt);
+              }
+              continue;
+            }
+
+            hadTransientBackendError = response.statusCode >= 500 || response.statusCode == 408 || response.statusCode == 429;
+            break;
+          } catch (e) {
+            hadTransientBackendError = true;
+            debugPrint('[Cashfree Wallet] Backend verify attempt $attempt error: $e');
+            if (attempt < maxAttempts && retryDelay > Duration.zero) {
+              await Future.delayed(retryDelay * attempt);
+            }
+          }
+        }
+      }
+
+      // 2. Direct Cashfree verification fallback (only if secret key is explicitly present)
       final bool isLive = useProduction && liveAppId.isNotEmpty;
       final String activeAppId = isLive ? liveAppId : sandboxAppId;
       final String activeSecret = isLive ? liveSecretKey : sandboxSecretKey;
-      final String targetUrl = isLive
-          ? 'https://api.cashfree.com/pg/orders/$orderId'
-          : 'https://sandbox.cashfree.com/pg/orders/$orderId';
 
-      debugPrint('[Cashfree Wallet] Verifying directly with $targetUrl');
-      final response = await http.get(
-        Uri.parse(targetUrl),
-        headers: {
-          'x-client-id': activeAppId,
-          'x-client-secret': activeSecret,
-          'x-api-version': '2023-08-01',
-        },
-      ).timeout(const Duration(seconds: 6));
+      if (activeAppId.isNotEmpty && activeSecret.isNotEmpty) {
+        try {
+          final String targetUrl = isLive
+              ? 'https://api.cashfree.com/pg/orders/$orderId'
+              : 'https://sandbox.cashfree.com/pg/orders/$orderId';
 
-      final data = jsonDecode(response.body);
-      if (response.statusCode == 200 && data['order_status'] == 'PAID') {
-        final double amt = (data['order_amount'] as num?)?.toDouble() ?? 0.0;
-        return {
-          'success': true,
-          'amountAdded': amt,
-          'isDirectVerified': true,
-          'message': 'Payment verified directly with Cashfree',
-        };
+          debugPrint('[Cashfree Wallet] Verifying directly with $targetUrl');
+          final response = await client
+              .get(
+                Uri.parse(targetUrl),
+                headers: {
+                  'x-client-id': activeAppId,
+                  'x-client-secret': activeSecret,
+                  'x-api-version': '2023-08-01',
+                },
+              )
+              .timeout(const Duration(seconds: 12));
+
+          final data = jsonDecode(response.body);
+          if (response.statusCode == 200 && data['order_status'] == 'PAID') {
+            final double amt = (data['order_amount'] as num?)?.toDouble() ?? 0.0;
+            return {
+              'success': true,
+              'amountAdded': amt,
+              'isDirectVerified': true,
+              'message': 'Payment verified directly with Cashfree',
+            };
+          }
+        } catch (e) {
+          hadTransientBackendError = true;
+          debugPrint('[Cashfree Wallet] Direct verification error: $e');
+        }
       }
-    } catch (e) {
-      debugPrint('[Cashfree Wallet] Direct verification error: $e');
-    }
 
-    return {'success': false, 'message': 'Could not verify payment status with server.'};
+      return {
+        'success': false,
+        'transientError': hadTransientBackendError || activeBackend.isNotEmpty,
+        'message': 'Could not verify payment status with server yet. It will sync automatically.',
+      };
+    } finally {
+      if (shouldCloseClient) {
+        client.close();
+      }
+    }
   }
 
 
@@ -420,7 +479,7 @@ class CashfreeService {
       if (paymentMethod == 'upi') {
         try {
           CFUPI upi;
-          if (upiAppPackage != null && upiAppPackage.isNotEmpty) {
+          if (upiAppPackage != null) {
             debugPrint('[Cashfree] Launching specific UPI app intent: $upiAppPackage');
             upi = CFUPIBuilder()
                 .setChannel(CFUPIChannel.INTENT)

@@ -1,4 +1,5 @@
 import 'package:flutter/material.dart';
+import '../utils/smooth_route.dart';
 import 'package:provider/provider.dart';
 import '../constants/colors.dart';
 import '../providers/app_state.dart';
@@ -141,9 +142,7 @@ class AddressScreen extends StatelessWidget {
                                 onPressed: () {
                                   Navigator.push(
                                     context,
-                                    MaterialPageRoute(
-                                      builder: (context) => AddAddressScreen(addressToEdit: address),
-                                    ),
+                                    smoothRoute(AddAddressScreen(addressToEdit: address)),
                                   );
                                 },
                                 constraints: const BoxConstraints(),
@@ -164,7 +163,7 @@ class AddressScreen extends StatelessWidget {
               onPressed: () {
                 Navigator.push(
                   context,
-                  MaterialPageRoute(builder: (context) => const AddAddressScreen()),
+                  smoothRoute(const AddAddressScreen()),
                 );
               },
               icon: const Icon(Icons.add, color: AppColors.primary),
@@ -194,7 +193,7 @@ class AddressScreen extends StatelessWidget {
                   ? () {
                       Navigator.push(
                         context,
-                        MaterialPageRoute(builder: (context) => const AddAddressScreen()),
+                        smoothRoute(const AddAddressScreen()),
                       );
                     }
                   : () {
@@ -203,7 +202,7 @@ class AddressScreen extends StatelessWidget {
                       } else {
                         Navigator.pushReplacement(
                           context,
-                          MaterialPageRoute(builder: (context) => const CheckoutScreen()),
+                          smoothRoute(const CheckoutScreen()),
                         );
                       }
                     },

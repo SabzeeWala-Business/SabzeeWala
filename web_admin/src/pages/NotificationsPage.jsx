@@ -65,19 +65,12 @@ export default function NotificationsPage() {
     },
   ];
 
-  const [backendUrl, setBackendUrl] = useState(() => {
-    return (
-      (typeof window !== 'undefined' && localStorage.getItem('sabzee_backend_url')) ||
-      NOTIFICATION_API_URL ||
-      'https://sabzeewala.onrender.com'
-    );
-  });
-  const [showUrlConfig, setShowUrlConfig] = useState(false);
+  const backendUrl = NOTIFICATION_API_URL;
   const [urlMessage, setUrlMessage] = useState('');
 
   // Fetch Server status and customer tokens
-  const checkStatus = async (targetUrl = backendUrl) => {
-    const url = (targetUrl || 'https://sabzeewala.onrender.com').replace(/\/+$/, '');
+  const checkStatus = async () => {
+    const url = backendUrl;
     try {
       setServerStatus((prev) => ({ ...prev, loading: true }));
       const res = await fetch(`${url}/api/notifications/status`);
@@ -90,8 +83,7 @@ export default function NotificationsPage() {
           registeredDevices: data.registeredDeviceCount || 0,
           projectId: data.projectId || 'sabzee-wala',
         });
-        localStorage.setItem('sabzee_backend_url', url);
-        setUrlMessage('Connected successfully to ' + url);
+        setUrlMessage('Connected to ' + url);
         return;
       }
       throw new Error('Received non-JSON response from server');
@@ -136,6 +128,9 @@ export default function NotificationsPage() {
   };
 
   useEffect(() => {
+    if (typeof window !== 'undefined') {
+      localStorage.removeItem('sabzee_backend_url');
+    }
     checkStatus();
     loadCustomers();
     loadLogs();
@@ -311,51 +306,13 @@ export default function NotificationsPage() {
         </div>
 
         <div style={{ display: 'flex', gap: 8, alignItems: 'center' }}>
-          {showUrlConfig ? (
-            <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
-              <input
-                type="text"
-                placeholder="https://sabzeewala.onrender.com"
-                value={backendUrl}
-                onChange={(e) => setBackendUrl(e.target.value)}
-                style={{ width: 230, padding: '6px 10px', fontSize: 13 }}
-              />
-              <button
-                type="button"
-                className="btn btn-primary btn-sm"
-                onClick={() => {
-                  checkStatus(backendUrl);
-                  setShowUrlConfig(false);
-                }}
-              >
-                Save & Test
-              </button>
-              <button
-                type="button"
-                className="btn btn-ghost btn-sm"
-                onClick={() => setShowUrlConfig(false)}
-              >
-                Cancel
-              </button>
-            </div>
-          ) : (
-            <div style={{ display: 'flex', gap: 8 }}>
-              <button
-                type="button"
-                className="btn btn-secondary btn-sm"
-                onClick={() => checkStatus(backendUrl)}
-              >
-                🔌 Test Connection
-              </button>
-              <button
-                type="button"
-                className="btn btn-ghost btn-sm"
-                onClick={() => setShowUrlConfig(true)}
-              >
-                ⚙️ Change URL
-              </button>
-            </div>
-          )}
+          <button
+            type="button"
+            className="btn btn-secondary btn-sm"
+            onClick={() => checkStatus()}
+          >
+            🔌 Test Connection
+          </button>
         </div>
       </div>
 

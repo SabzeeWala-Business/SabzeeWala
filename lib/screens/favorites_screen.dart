@@ -6,6 +6,8 @@ import '../models/models.dart';
 import 'product_detail_screen.dart';
 import '../widgets/product_image.dart';
 import '../widgets/quantity_selector_sheet.dart';
+import '../utils/smooth_route.dart';
+import '../widgets/cart_fly_overlay.dart';
 
 class FavoritesScreen extends StatefulWidget {
   const FavoritesScreen({super.key});
@@ -123,9 +125,7 @@ class _FavoritesScreenState extends State<FavoritesScreen> {
                   onTap: () {
                     Navigator.push(
                       context,
-                      MaterialPageRoute(
-                        builder: (context) => ProductDetailScreen(product: product),
-                      ),
+                      smoothRoute(ProductDetailScreen(product: product)),
                     );
                   },
                   child: Container(
@@ -259,16 +259,38 @@ class _FavoritesScreenState extends State<FavoritesScreen> {
                         // Add to Cart
                         Padding(
                           padding: const EdgeInsets.only(left: 10, right: 10, bottom: 10),
-                          child: cartQty == 0
-                              ? ElevatedButton(
-                                  onPressed: () {
-                                    appState.addToCart(
-                                      product,
-                                      selectedUnit: selectedUnit,
-                                      price: activePrice,
-                                      originalPrice: activeOriginalPrice,
-                                    );
-                                  },
+                          child: !appState.isProductInStock(product.id, selectedUnit: selectedUnit)
+                              ? Container(
+                                  width: double.infinity,
+                                  height: 36,
+                                  alignment: Alignment.center,
+                                  decoration: BoxDecoration(
+                                    color: Colors.grey.shade100,
+                                    borderRadius: BorderRadius.circular(10),
+                                    border: Border.all(color: Colors.grey.shade300, width: 0.8),
+                                  ),
+                                  child: Text(
+                                    'SOLD OUT',
+                                    style: TextStyle(
+                                      fontWeight: FontWeight.bold,
+                                      color: Colors.grey.shade500,
+                                      fontSize: 12,
+                                    ),
+                                  ),
+                                )
+                              : cartQty == 0
+                                  ? ElevatedButton(
+                                      onPressed: () {
+                                        final added = appState.addToCart(
+                                          product,
+                                          selectedUnit: selectedUnit,
+                                          price: activePrice,
+                                          originalPrice: activeOriginalPrice,
+                                        );
+                                        if (added) {
+                                          CartFlyOverlay.fly(context, imageUrl: product.imageUrl);
+                                        }
+                                      },
                                   style: ElevatedButton.styleFrom(
                                     backgroundColor: Colors.white,
                                     foregroundColor: AppColors.primary,
@@ -323,12 +345,17 @@ class _FavoritesScreenState extends State<FavoritesScreen> {
                                       IconButton(
                                         padding: EdgeInsets.zero,
                                         icon: const Icon(Icons.add, color: Colors.white, size: 16),
-                                        onPressed: () => appState.addToCart(
-                                          product,
-                                          selectedUnit: selectedUnit,
-                                          price: activePrice,
-                                          originalPrice: activeOriginalPrice,
-                                        ),
+                                        onPressed: () {
+                                          final added = appState.addToCart(
+                                            product,
+                                            selectedUnit: selectedUnit,
+                                            price: activePrice,
+                                            originalPrice: activeOriginalPrice,
+                                          );
+                                          if (added) {
+                                            CartFlyOverlay.fly(context, imageUrl: product.imageUrl);
+                                          }
+                                        },
                                       ),
                                     ],
                                   ),

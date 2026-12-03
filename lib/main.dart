@@ -123,6 +123,10 @@ void main() async {
   );
 }
 
+/// Smooth, fast fade+slide page transition — use this everywhere instead of
+/// default MaterialPageRoute.push to eliminate the heavy default flip animation.
+/// Import from utils/smooth_route.dart in screens.
+
 class SabzeeWalaApp extends StatelessWidget {
   const SabzeeWalaApp({super.key});
 
@@ -143,6 +147,13 @@ class SabzeeWalaApp extends StatelessWidget {
         ),
         scaffoldBackgroundColor: AppColors.background,
         fontFamily: 'Inter', // Defaulting to clean modern font styling
+        // Use fast page transitions globally (no heavy default slide)
+        pageTransitionsTheme: const PageTransitionsTheme(
+          builders: {
+            TargetPlatform.android: FadeUpwardsPageTransitionsBuilder(),
+            TargetPlatform.iOS: CupertinoPageTransitionsBuilder(),
+          },
+        ),
         appBarTheme: const AppBarTheme(
           elevation: 0,
           backgroundColor: Colors.white,

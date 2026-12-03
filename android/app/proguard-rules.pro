@@ -18,3 +18,13 @@
 # Play Core & Split Compat (suppress unreferenced deferred component warnings)
 -dontwarn com.google.android.play.core.**
 
+# Geolocator - prevent R8 from stripping location classes on release builds
+-keep class com.baseflow.geolocator.** { *; }
+-dontwarn com.baseflow.geolocator.**
+-keep class com.google.android.gms.location.** { *; }
+-dontwarn com.google.android.gms.location.**
+
+# Geocoding - prevent R8 from stripping geocoding classes on release builds
+-keep class com.baseflow.geocoding.** { *; }
+-dontwarn com.baseflow.geocoding.**
+

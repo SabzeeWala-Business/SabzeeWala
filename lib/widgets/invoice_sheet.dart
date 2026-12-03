@@ -117,11 +117,21 @@ class _InvoiceBottomSheetContentState extends State<_InvoiceBottomSheetContent> 
       buffer.writeln('${line.padRight(36)} $price');
     }
 
-    final double itemsSubtotal = (widget.order.totalAmount - 2).clamp(0, 999999).toDouble();
+    final double itemsSubtotal = widget.order.items.isNotEmpty
+        ? widget.order.items.fold(0.0, (sum, item) => sum + (item.price * item.quantity))
+        : (widget.order.totalAmount - 2).clamp(0, 999999).toDouble();
+    const double handlingFee = 2.0;
+    final double delta = widget.order.totalAmount - (itemsSubtotal + handlingFee);
+    final double deliveryCharge = delta > 0.5 ? delta : 0.0;
+    final double discountApplied = delta < -0.5 ? -delta : 0.0;
+
     buffer.writeln('----------------------------------------------');
     buffer.writeln('${'Items Subtotal:'.padRight(36)} ₹${itemsSubtotal.toStringAsFixed(0)}');
-    buffer.writeln('${'Handling Fee:'.padRight(36)} ₹2.00');
-    buffer.writeln('${'Delivery Fee:'.padRight(36)} FREE');
+    buffer.writeln('${'Handling Fee:'.padRight(36)} ₹${handlingFee.toStringAsFixed(2)}');
+    buffer.writeln('${'Delivery Fee:'.padRight(36)} ${deliveryCharge > 0 ? '₹${deliveryCharge.toStringAsFixed(0)}' : 'FREE'}');
+    if (discountApplied > 0) {
+      buffer.writeln('${'Discount / Wallet:'.padRight(36)} -₹${discountApplied.toStringAsFixed(0)}');
+    }
     buffer.writeln('==============================================');
     buffer.writeln('${'TOTAL AMOUNT:'.padRight(36)} ₹${widget.order.totalAmount.toStringAsFixed(0)}');
     buffer.writeln('${'PAYMENT STATUS:'.padRight(36)} ${isPaid ? "PAID" : "COD"}');
@@ -181,7 +191,13 @@ class _InvoiceBottomSheetContentState extends State<_InvoiceBottomSheetContent> 
     final String custPhone = _getCustomerPhone();
     final String address = _getDeliveryAddress();
     final String dateStr = _formatDate(widget.order.date);
-    final double itemsSubtotal = (widget.order.totalAmount - 2).clamp(0, 999999).toDouble();
+    final double itemsSubtotal = widget.order.items.isNotEmpty
+        ? widget.order.items.fold(0.0, (sum, item) => sum + (item.price * item.quantity))
+        : (widget.order.totalAmount - 2).clamp(0, 999999).toDouble();
+    const double handlingFee = 2.0;
+    final double delta = widget.order.totalAmount - (itemsSubtotal + handlingFee);
+    final double deliveryCharge = delta > 0.5 ? delta : 0.0;
+    final double discountApplied = delta < -0.5 ? -delta : 0.0;
 
     return Container(
       constraints: BoxConstraints(
@@ -397,9 +413,17 @@ class _InvoiceBottomSheetContentState extends State<_InvoiceBottomSheetContent> 
                       children: [
                         _buildSummaryRow('Items Subtotal', '₹${itemsSubtotal.toStringAsFixed(0)}'),
                         const SizedBox(height: 6),
-                        _buildSummaryRow('Product Handling Fee', '₹2.00'),
+                        _buildSummaryRow('Product Handling Fee', '₹${handlingFee.toStringAsFixed(2)}'),
                         const SizedBox(height: 6),
-                        _buildSummaryRow('Delivery Fee', 'FREE', isHighlight: true),
+                        _buildSummaryRow(
+                          'Delivery Fee',
+                          deliveryCharge > 0 ? '₹${deliveryCharge.toStringAsFixed(0)}' : 'FREE',
+                          isHighlight: deliveryCharge == 0,
+                        ),
+                        if (discountApplied > 0) ...[
+                          const SizedBox(height: 6),
+                          _buildSummaryRow('Discount / Wallet', '-₹${discountApplied.toStringAsFixed(0)}', isHighlight: true),
+                        ],
                         const Divider(height: 18),
                         Row(
                           mainAxisAlignment: MainAxisAlignment.spaceBetween,

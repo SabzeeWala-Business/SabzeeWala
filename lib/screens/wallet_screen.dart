@@ -127,10 +127,13 @@ class _WalletScreenState extends State<WalletScreen> {
                     } else {
                       messenger.showSnackBar(
                         const SnackBar(
-                          content: Text("Payment successful. Syncing wallet balance..."),
+                          content: Text("Payment received! Syncing wallet balance..."),
                           backgroundColor: AppColors.primary,
                         ),
                       );
+                      Future.delayed(const Duration(seconds: 4), () {
+                        if (mounted) _loadWalletData();
+                      });
                     }
                   },
                   onFailure: (message, failedOrderId) {

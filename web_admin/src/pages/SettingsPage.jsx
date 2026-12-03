@@ -72,7 +72,7 @@ export default function SettingsPage() {
 
       <form onSubmit={save} style={{ maxWidth: 840, display: 'flex', flexDirection: 'column', gap: 20 }}>
         {/* Store Open / Status Card */}
-        <div style={{ background: '#fff', padding: 20, borderRadius: 14, boxShadow: '0 1px 3px rgba(0,0,0,0.05)', border: '1px solid #e2e8f0' }}>
+        <div className="sz-card" style={{ padding: 20 }}>
           <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
             <div>
               <strong style={{ fontSize: 16, display: 'block' }}>Live Store Status</strong>
@@ -95,7 +95,7 @@ export default function SettingsPage() {
         </div>
 
         {/* Dynamic Pricing & Delivery Charges */}
-        <div style={{ background: '#fff', padding: 20, borderRadius: 14, boxShadow: '0 1px 3px rgba(0,0,0,0.05)', border: '1px solid #e2e8f0' }}>
+        <div className="sz-card" style={{ padding: 20 }}>
           <strong style={{ fontSize: 15, color: '#1e293b', display: 'block', marginBottom: 14 }}>
             💰 App Pricing & Delivery Fee Rules
           </strong>
@@ -162,7 +162,7 @@ export default function SettingsPage() {
         </div>
 
         {/* Operating Hours & Contact Info */}
-        <div style={{ background: '#fff', padding: 20, borderRadius: 14, boxShadow: '0 1px 3px rgba(0,0,0,0.05)', border: '1px solid #e2e8f0' }}>
+        <div className="sz-card" style={{ padding: 20 }}>
           <strong style={{ fontSize: 15, color: '#1e293b', display: 'block', marginBottom: 14 }}>
             🕒 Operating Hours & Support Contacts
           </strong>

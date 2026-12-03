@@ -9,8 +9,8 @@ void showProductQuantitySelector(
   Product product,
   int currentQty,
 ) {
-  final int maxLimit = appState.getMaxLimitForProduct(product);
   final String activeUnit = appState.getProductSelectedUnit(product);
+  final int maxLimit = appState.getMaxLimitForProduct(product, selectedUnit: activeUnit);
   final prices = appState.getProductPriceForUnit(product, activeUnit);
   final double unitPrice = prices['price']!;
 
@@ -50,7 +50,7 @@ void showProductQuantitySelector(
                       ),
                       const SizedBox(height: 2),
                       Text(
-                        "Active Weight: $activeUnit  •  ₹${unitPrice.toStringAsFixed(0)}/pack (Max: $maxLimit)",
+                        "Selected: $activeUnit  •  ₹${unitPrice.toStringAsFixed(0)} (Max: $maxLimit)",
                         style: const TextStyle(fontSize: 12, color: AppColors.textLight),
                       ),
                     ],
@@ -94,7 +94,7 @@ void showProductQuantitySelector(
                       ),
                     ),
                     title: Text(
-                      "$qty pack${qty > 1 ? 's' : ''} ($activeUnit each)",
+                      "$qty × $activeUnit",
                       style: TextStyle(
                         fontWeight: isSelected ? FontWeight.bold : FontWeight.w500,
                         color: isSelected ? AppColors.primary : AppColors.textDark,
@@ -130,7 +130,7 @@ void showProductQuantitySelector(
             const SizedBox(height: 8),
             TextButton.icon(
               onPressed: () {
-                appState.removeFromCart(product, selectedUnit: activeUnit);
+                appState.deleteFromCart(product, selectedUnit: activeUnit);
                 Navigator.pop(context);
               },
               icon: const Icon(Icons.delete_outline, color: Colors.red, size: 18),

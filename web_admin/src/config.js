@@ -5,18 +5,18 @@ export const SUPABASE_ANON_KEY =
   import.meta.env.VITE_SUPABASE_ANON_KEY || 'eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6Im1ocXlhcXZubHVycWFtb2plbGFlIiwicm9sZSI6InNlcnZpY2Vfcm9sZSIsImlhdCI6MTc5MTg4NTIwNiwiZXhwIjoyMTA3NDYxMjA2fQ.Nmb5WhS0INMzJtzJHUDVRF0rFulzD8qAEJ9Ngt8SzMI';
 export const STORAGE_BUCKET = 'SabzeeWala';
 
-/** Express MSG91 OTP API (same backend the mobile app uses) */
-export const AUTH_API_URL =
-  import.meta.env.VITE_AUTH_API_URL ||
+/** Permanent cloud backend URL (Render production server) */
+export const BACKEND_URL = (
   import.meta.env.VITE_API_URL ||
-  'https://sabzeewala.onrender.com';
+  import.meta.env.VITE_AUTH_API_URL ||
+  'https://sabzeewala.onrender.com'
+).replace(/\/+$/, '');
+
+/** Express MSG91 OTP API (same backend the mobile app uses) */
+export const AUTH_API_URL = BACKEND_URL;
 
 /** Backend API URL for Push Notifications and Server Endpoints */
-export const NOTIFICATION_API_URL =
-  (typeof window !== 'undefined' && localStorage.getItem('sabzee_backend_url')) ||
-  import.meta.env.VITE_API_URL ||
-  import.meta.env.VITE_AUTH_API_URL ||
-  'https://sabzeewala.onrender.com';
+export const NOTIFICATION_API_URL = BACKEND_URL;
 
 export function formatPhoneE164(phone) {
   const digits = String(phone || '').replace(/\D/g, '');

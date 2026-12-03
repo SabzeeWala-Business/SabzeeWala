@@ -1958,41 +1958,38 @@ class AppState extends ChangeNotifier {
 
   Product? findProductById(String id) {
     if (id.isEmpty) return null;
-    try {
-      return _products.firstWhere(
-        (p) => p.id == id || (p.productId.isNotEmpty && p.productId == id),
-      );
-    } catch (_) {
-      return null;
+    for (final p in _products) {
+      if (p.id == id || (p.productId.isNotEmpty && p.productId == id)) {
+        return p;
+      }
+      if (p.variants != null && p.variants!.any((v) => v.id == id)) {
+        return p;
+      }
     }
+    return null;
+  }
+
+  ProductVariantOption? findVariantOption(Product product, String? unit) {
+    if (product.variants == null || product.variants!.isEmpty) return null;
+    if (unit != null && unit.isNotEmpty) {
+      final target = normalizeUnit(unit).toLowerCase();
+      for (final v in product.variants!) {
+        if (normalizeUnit(v.unit).toLowerCase() == target) {
+          return v;
+        }
+      }
+    }
+    return product.variants!.first;
+  }
+
+  String getVariantIdForUnit(Product product, String unit) {
+    final v = findVariantOption(product, unit);
+    if (v != null && v.id.isNotEmpty) return v.id;
+    return product.id;
   }
 
   // Active Cart State
   final Map<String, CartItem> _cart = {};
-
-  void _syncCartPricesSilently() {
-    if (_cart.isEmpty || _products.isEmpty) return;
-    for (final key in _cart.keys.toList()) {
-      final item = _cart[key];
-      if (item == null) continue;
-      final liveProduct = findProductById(item.product.id) ??
-          (item.product.productId.isNotEmpty ? findProductById(item.product.productId) : null);
-      if (liveProduct != null) {
-        final prices = getProductPriceForUnit(liveProduct, item.selectedUnit);
-        final double newPrice = prices['price'] ?? liveProduct.price;
-        final double newOriginalPrice = prices['originalPrice'] ?? liveProduct.originalPrice;
-        if ((item.price - newPrice).abs() > 0.001 ||
-            (item.originalPrice - newOriginalPrice).abs() > 0.001 ||
-            !identical(item.product, liveProduct)) {
-          _cart[key] = item.copyWith(
-            product: liveProduct,
-            price: newPrice,
-            originalPrice: newOriginalPrice,
-          );
-        }
-      }
-    }
-  }
 
   bool syncCartWithCatalog({bool notify = true}) {
     if (_cart.isEmpty || _products.isEmpty) return false;
@@ -2000,17 +1997,43 @@ class AppState extends ChangeNotifier {
     for (final key in _cart.keys.toList()) {
       final item = _cart[key];
       if (item == null) continue;
-      final liveProduct = findProductById(item.product.id) ??
+      final liveProduct = findProductById(item.variantId) ??
+          findProductById(item.product.id) ??
           (item.product.productId.isNotEmpty ? findProductById(item.product.productId) : null);
       if (liveProduct != null) {
-        final prices = getProductPriceForUnit(liveProduct, item.selectedUnit);
+        final options = getProductUnitOptions(liveProduct);
+        final normSelected = normalizeUnit(item.selectedUnit);
+        final String effectiveUnit = options.contains(normSelected)
+            ? normSelected
+            : (options.isNotEmpty ? options.first : normalizeUnit(liveProduct.unit));
+
+        final variant = findVariantOption(liveProduct, effectiveUnit);
+        final String newVariantId = (variant != null && variant.id.isNotEmpty) ? variant.id : liveProduct.id;
+        final prices = getProductPriceForUnit(liveProduct, effectiveUnit);
         final double newPrice = prices['price'] ?? liveProduct.price;
         final double newOriginalPrice = prices['originalPrice'] ?? liveProduct.originalPrice;
-        if ((item.price - newPrice).abs() > 0.001 ||
+
+        final int maxLimit = getMaxLimitForProduct(liveProduct, selectedUnit: effectiveUnit);
+        if (maxLimit <= 0 || liveProduct.isSoldOut) {
+          _cart.remove(key);
+          changed = true;
+          continue;
+        }
+        final int clampedQty = item.quantity > maxLimit ? maxLimit : item.quantity;
+        final String expectedKey = "${liveProduct.id}_$effectiveUnit";
+
+        if (expectedKey != key ||
+            item.variantId != newVariantId ||
+            item.quantity != clampedQty ||
+            (item.price - newPrice).abs() > 0.001 ||
             (item.originalPrice - newOriginalPrice).abs() > 0.001 ||
             !identical(item.product, liveProduct)) {
-          _cart[key] = item.copyWith(
+          _cart.remove(key);
+          _cart[expectedKey] = item.copyWith(
             product: liveProduct,
+            variantId: newVariantId,
+            quantity: clampedQty,
+            selectedUnit: effectiveUnit,
             price: newPrice,
             originalPrice: newOriginalPrice,
           );
@@ -2027,27 +2050,17 @@ class AppState extends ChangeNotifier {
     return changed;
   }
 
-  Map<String, CartItem> get cart {
-    _syncCartPricesSilently();
-    return _cart;
-  }
+  Map<String, CartItem> get cart => _cart;
 
-  List<CartItem> get cartItems {
-    _syncCartPricesSilently();
-    return _cart.values.toList();
-  }
+  List<CartItem> get cartItems => _cart.values.toList();
 
   int get cartCount => _cart.values.fold(0, (sum, item) => sum + item.quantity);
 
-  double get cartSubtotal {
-    _syncCartPricesSilently();
-    return _cart.values.fold(0.0, (sum, item) => sum + item.totalProductPrice);
-  }
+  double get cartSubtotal =>
+      _cart.values.fold(0.0, (sum, item) => sum + item.totalProductPrice);
 
-  double get cartSubtotalOriginal {
-    _syncCartPricesSilently();
-    return _cart.values.fold(0.0, (sum, item) => sum + (item.originalPrice * item.quantity));
-  }
+  double get cartSubtotalOriginal =>
+      _cart.values.fold(0.0, (sum, item) => sum + (item.originalPrice * item.quantity));
 
   double get mrpDiscount => (cartSubtotalOriginal - cartSubtotal).clamp(0.0, double.infinity);
 
@@ -2152,7 +2165,7 @@ class AppState extends ChangeNotifier {
   double get deliveryFee => (cartSubtotal > 0 && !_isStorePickup) ? 30.0 : 0.0;
   bool get isDeliveryFree => cartSubtotal >= 139;
   // TODO: Re-enable delivery fee after testing
-  double get activeDeliveryFee => 0.0; // isDeliveryFree ? 0.0 : deliveryFee;
+  double get activeDeliveryFee => isDeliveryFree ? 0.0 : deliveryFee;
 
   double get packagingFee => 0.0;
   bool get isHandlingFree => true;
@@ -2178,9 +2191,195 @@ class AppState extends ChangeNotifier {
     notifyListeners();
   }
 
-  Future<void> fetchWalletData() async {
+  bool _isReconcilingPendingWallet = false;
+
+  String _pendingWalletKey(String uid) {
+    final cleanPhone = uid.replaceAll(RegExp(r'\D'), '');
+    final canonical = cleanPhone.length >= 10
+        ? cleanPhone.substring(cleanPhone.length - 10)
+        : uid;
+    return 'pending_wallet_orders_$canonical';
+  }
+
+  Future<void> _savePendingWalletOrder(String uid, String orderId, double amount) async {
+    if (uid.isEmpty || orderId.isEmpty) return;
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      final key = _pendingWalletKey(uid);
+      final List<String> existing = prefs.getStringList(key) ?? [];
+      final List<Map<String, dynamic>> decoded = existing
+          .map((s) {
+            try {
+              return jsonDecode(s) as Map<String, dynamic>;
+            } catch (_) {
+              return <String, dynamic>{};
+            }
+          })
+          .where((m) => (m['orderId'] ?? '').toString().isNotEmpty)
+          .toList();
+
+      if (decoded.any((m) => m['orderId'] == orderId)) return;
+      decoded.add({
+        'orderId': orderId,
+        'amount': amount,
+        'createdAt': DateTime.now().toIso8601String(),
+      });
+      await prefs.setStringList(key, decoded.map((m) => jsonEncode(m)).toList());
+    } catch (_) {}
+  }
+
+  Future<void> _removePendingWalletOrder(String uid, String orderId) async {
+    if (uid.isEmpty || orderId.isEmpty) return;
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      final key = _pendingWalletKey(uid);
+      final List<String> existing = prefs.getStringList(key) ?? [];
+      if (existing.isEmpty) return;
+      final filtered = existing.where((s) {
+        try {
+          final m = jsonDecode(s) as Map<String, dynamic>;
+          return m['orderId'] != orderId;
+        } catch (_) {
+          return false;
+        }
+      }).toList();
+      await prefs.setStringList(key, filtered);
+    } catch (_) {}
+  }
+
+  Future<void> _reconcilePendingWalletOrders(String uid) async {
+    if (_isReconcilingPendingWallet || uid.isEmpty) return;
+    _isReconcilingPendingWallet = true;
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      final key = _pendingWalletKey(uid);
+      final List<String> rawList = prefs.getStringList(key) ?? [];
+      if (rawList.isEmpty) return;
+
+      for (final raw in List<String>.from(rawList)) {
+        Map<String, dynamic> item;
+        try {
+          item = jsonDecode(raw) as Map<String, dynamic>;
+        } catch (_) {
+          continue;
+        }
+        final String orderId = (item['orderId'] ?? '').toString();
+        final double amount = (item['amount'] as num?)?.toDouble() ?? 0.0;
+        if (orderId.isEmpty) continue;
+
+        final verification = await CashfreeService().verifyWalletPayment(
+          orderId: orderId,
+          userId: uid,
+        );
+
+        if (verification['success'] == true) {
+          if (verification['isDirectVerified'] == true) {
+            await _applyDirectWalletCreditToSupabase(uid: uid, orderId: orderId, amount: amount);
+          } else if (verification['newBalance'] != null) {
+            _walletBalance = (verification['newBalance'] as num).toDouble();
+            await prefs.setDouble('wallet_balance', _walletBalance);
+          }
+          await _removePendingWalletOrder(uid, orderId);
+        } else {
+          final String status = (verification['orderStatus'] ?? '').toString().toUpperCase();
+          final bool isTransient = verification['transientError'] == true || status == 'ACTIVE';
+          if (!isTransient && status.isNotEmpty) {
+            await _removePendingWalletOrder(uid, orderId);
+          }
+        }
+      }
+    } catch (e) {
+      print("Pending wallet reconciliation error: $e");
+    } finally {
+      _isReconcilingPendingWallet = false;
+    }
+  }
+
+  Future<void> _applyDirectWalletCreditToSupabase({
+    required String uid,
+    required String orderId,
+    required double amount,
+  }) async {
+    if (!_supabaseService.isSupabaseAvailable) {
+      _walletBalance += amount;
+      return;
+    }
+
+    final cleanPhone = uid.replaceAll(RegExp(r'\D'), '');
+    final phone10 = cleanPhone.length >= 10 ? cleanPhone.substring(cleanPhone.length - 10) : cleanPhone;
+    final phone91 = cleanPhone.length == 10 ? '91$cleanPhone' : cleanPhone;
+
+    // Idempotency check so webhook + client never double-credit
+    try {
+      final List<dynamic> existingTx = await _supabaseService.client!
+          .from('wallet_transactions')
+          .select('id')
+          .ilike('description', '%$orderId%')
+          .limit(1);
+      if (existingTx.isNotEmpty) return;
+    } catch (_) {}
+
+    dynamic userRow;
+    try {
+      userRow = await _supabaseService.client!
+          .from('users')
+          .select('id, wallet_balance')
+          .or('id.eq.$uid,mobile.eq.$uid,id.eq.$phone10,mobile.eq.$phone10,id.eq.$phone91,mobile.eq.$phone91')
+          .limit(1)
+          .maybeSingle();
+    } catch (_) {
+      userRow = await _supabaseService.client!
+          .from('users')
+          .select('id, wallet_balance')
+          .eq('id', uid)
+          .limit(1)
+          .maybeSingle();
+    }
+
+    final targetId = userRow?['id']?.toString() ?? (phone10.isNotEmpty ? phone10 : uid);
+    double current = 0.0;
+    if (userRow != null && userRow['wallet_balance'] != null) {
+      current = (userRow['wallet_balance'] as num).toDouble();
+    }
+    final nextBalance = current + amount;
+
+    if (userRow != null) {
+      await _supabaseService.client!
+          .from('users')
+          .update({'wallet_balance': nextBalance})
+          .eq('id', targetId);
+    } else {
+      await _supabaseService.client!
+          .from('users')
+          .upsert({
+            'id': targetId,
+            'mobile': phone10.isNotEmpty ? phone10 : uid,
+            'full_name': _userName.isNotEmpty ? _userName : 'Sabzee Customer',
+            'wallet_balance': nextBalance,
+            'status': 'active',
+          });
+    }
+
+    await _supabaseService.client!
+        .from('wallet_transactions')
+        .insert({
+          'user_id': targetId,
+          'amount': amount,
+          'type': 'deposit',
+          'description': 'Added cash via Cashfree (Order #$orderId)',
+          'status': 'completed',
+        });
+
+    _walletBalance = nextBalance;
+  }
+
+  Future<void> fetchWalletData({bool reconcilePending = true}) async {
     final uid = _userMobile ?? _supabaseService.currentUserId;
     if (uid.isEmpty) return;
+
+    if (reconcilePending) {
+      await _reconcilePendingWalletOrders(uid);
+    }
 
     final cleanPhone = uid.replaceAll(RegExp(r'\D'), '');
     final phone10 = cleanPhone.length >= 10 ? cleanPhone.substring(cleanPhone.length - 10) : cleanPhone;
@@ -2194,7 +2393,7 @@ class AppState extends ChangeNotifier {
         final url = '${activeBackend.replaceAll(RegExp(r'/+$'), '')}/api/wallet/balance/$uid';
         final response = await http
             .get(Uri.parse(url), headers: {'Accept': 'application/json'})
-            .timeout(const Duration(seconds: 3));
+            .timeout(const Duration(seconds: 15));
 
         if (response.statusCode == 200) {
           final data = jsonDecode(response.body);
@@ -2218,19 +2417,21 @@ class AppState extends ChangeNotifier {
     if (!_supabaseService.isSupabaseAvailable) return;
 
     try {
-      // 1. Fetch latest wallet balance from users table (checking both formats)
+      // 1. Fetch latest wallet balance from users table (checking both formats safely)
       dynamic userRow;
       try {
         userRow = await _supabaseService.client!
             .from('users')
             .select('wallet_balance')
             .or('id.eq.$uid,mobile.eq.$uid,id.eq.$phone10,mobile.eq.$phone10,id.eq.$phone91,mobile.eq.$phone91')
+            .limit(1)
             .maybeSingle();
       } catch (_) {
         userRow = await _supabaseService.client!
             .from('users')
             .select('wallet_balance')
             .eq('id', uid)
+            .limit(1)
             .maybeSingle();
       }
 
@@ -2276,9 +2477,7 @@ class AppState extends ChangeNotifier {
     final uid = _userMobile ?? _supabaseService.currentUserId;
     if (uid.isEmpty) return false;
 
-    final cleanPhone = uid.replaceAll(RegExp(r'\D'), '');
-    final phone10 = cleanPhone.length >= 10 ? cleanPhone.substring(cleanPhone.length - 10) : cleanPhone;
-    final phone91 = cleanPhone.length == 10 ? '91$cleanPhone' : cleanPhone;
+    await _savePendingWalletOrder(uid, orderId, amount);
 
     try {
       // 1. Verify via Backend API
@@ -2288,68 +2487,25 @@ class AppState extends ChangeNotifier {
       );
 
       if (verification['success'] == true) {
-        if (verification['newBalance'] != null) {
+        if (verification['isDirectVerified'] == true) {
+          await _applyDirectWalletCreditToSupabase(uid: uid, orderId: orderId, amount: amount);
+        } else if (verification['newBalance'] != null) {
           _walletBalance = (verification['newBalance'] as num).toDouble();
         } else {
           _walletBalance += amount;
         }
+        await _removePendingWalletOrder(uid, orderId);
         final prefs = await SharedPreferences.getInstance();
         await prefs.setDouble('wallet_balance', _walletBalance);
-        await fetchWalletData();
+        await fetchWalletData(reconcilePending: false);
         notifyListeners();
         return true;
       }
 
-      // 2. If direct gateway verification succeeded (backend was offline), credit via Supabase
-      if (verification['isDirectVerified'] == true) {
-        if (_supabaseService.isSupabaseAvailable) {
-          dynamic userRow;
-          try {
-            userRow = await _supabaseService.client!
-                .from('users')
-                .select('id, wallet_balance')
-                .or('id.eq.$uid,mobile.eq.$uid,id.eq.$phone10,mobile.eq.$phone10,id.eq.$phone91,mobile.eq.$phone91')
-                .maybeSingle();
-          } catch (_) {
-            userRow = await _supabaseService.client!
-                .from('users')
-                .select('id, wallet_balance')
-                .eq('id', uid)
-                .maybeSingle();
-          }
-
-          final targetId = userRow?['id']?.toString() ?? uid;
-          double current = 0.0;
-          if (userRow != null && userRow['wallet_balance'] != null) {
-            current = (userRow['wallet_balance'] as num).toDouble();
-          }
-          final nextBalance = current + amount;
-
-          await _supabaseService.client!
-              .from('users')
-              .update({'wallet_balance': nextBalance})
-              .eq('id', targetId);
-
-          await _supabaseService.client!
-              .from('wallet_transactions')
-              .insert({
-                'user_id': targetId,
-                'amount': amount,
-                'type': 'deposit',
-                'description': 'Added cash via Cashfree ($orderId)',
-                'status': 'completed',
-              });
-
-          _walletBalance = nextBalance;
-        } else {
-          _walletBalance += amount;
-        }
-
-        final prefs = await SharedPreferences.getInstance();
-        await prefs.setDouble('wallet_balance', _walletBalance);
-        await fetchWalletData();
-        notifyListeners();
-        return true;
+      final String status = (verification['orderStatus'] ?? '').toString().toUpperCase();
+      final bool isTransient = verification['transientError'] == true || status == 'ACTIVE';
+      if (!isTransient && status.isNotEmpty) {
+        await _removePendingWalletOrder(uid, orderId);
       }
 
       return false;
@@ -2454,32 +2610,79 @@ class AppState extends ChangeNotifier {
 
   double get cartTotal => (cartSubtotal + activeDeliveryFee + activeHandlingFee + handlingCharge - couponDiscount - walletDeduction).clamp(0.0, double.infinity);
 
-  int getMaxLimitForProduct(Product product) {
-    final cat = (product.category ?? '').toLowerCase();
-    final name = (product.name ?? '').toLowerCase();
-    
+  int getMaxLimitForProduct(Product product, {String? selectedUnit}) {
+    final cat = (product.category).toLowerCase();
+    final name = (product.name).toLowerCase();
+
+    int policyLimit = 5;
     if (cat.contains('vegetable') || cat.contains('veg') || cat.contains('fruit')) {
-      return 5; // Max 5 items/kg for fresh veggies and fruits
+      policyLimit = 5; // Max 5 items/kg for fresh veggies and fruits
     } else if (cat.contains('dairy') || name.contains('milk') || name.contains('egg')) {
-      return 10; // Max 10 units for milk/dairy/eggs
+      policyLimit = 10; // Max 10 units for milk/dairy/eggs
     } else if (cat.contains('grocery') || name.contains('atta') || name.contains('rice') || name.contains('dal')) {
-      return 3; // Max 3 items for heavy grocery staples
+      policyLimit = 3; // Max 3 items for heavy grocery staples
     }
-    return 5; // Default limit is 5 items per user order
+
+    // Respect per-variant stock availability from the database
+    if (product.isSoldOut) return 0;
+    final variant = findVariantOption(product, selectedUnit ?? getProductSelectedUnit(product));
+    final int availableStock = variant != null ? variant.stock : product.stock;
+    if (availableStock <= 0) return 0;
+    return availableStock < policyLimit ? availableStock : policyLimit;
   }
 
   // Global synchronized selected unit tracking across all screens
   final Map<String, String> _selectedProductUnits = {};
+  final Map<String, Timer> _dbCartSyncTimers = {};
+
+  void _scheduleDbCartSync(String variantId, int quantity, {String? imageUrl}) {
+    final uid = userMobile ?? _supabaseService.currentUserId;
+    if (uid.isEmpty || variantId.isEmpty) return;
+    _dbCartSyncTimers[variantId]?.cancel();
+    _dbCartSyncTimers[variantId] = Timer(const Duration(milliseconds: 220), () {
+      _dbCartSyncTimers.remove(variantId);
+      if (quantity <= 0) {
+        _supabaseService.removeFromCartFromDb(uid, variantId);
+      } else {
+        _supabaseService.saveCartItem(uid, variantId, quantity, imageUrl: imageUrl);
+      }
+    });
+  }
+
+  void _cancelAllDbCartSyncTimers() {
+    for (final timer in _dbCartSyncTimers.values) {
+      timer.cancel();
+    }
+    _dbCartSyncTimers.clear();
+  }
 
   static String normalizeUnit(String raw) {
     final s = raw.trim().toLowerCase();
-    if (s == '100 g' || s == '100g' || s == '100 gm' || s == '100gm') return '100g';
-    if (s == '250 g' || s == '250g' || s == '250 gm' || s == '250gm') return '250g';
-    if (s == '500 g' || s == '500g' || s == '500 gm' || s == '500gm') return '500g';
+    if (s == '100 g' || s == '100g' || s == '100 gm' || s == '100gm') return '100 g';
+    if (s == '150 g' || s == '150g' || s == '150 gm' || s == '150gm') return '150 g';
+    if (s == '200 g' || s == '200g' || s == '200 gm' || s == '200gm') return '200 g';
+    if (s == '250 g' || s == '250g' || s == '250 gm' || s == '250gm') return '250 g';
+    if (s == '300 g' || s == '300g' || s == '300 gm' || s == '300gm') return '300 g';
+    if (s == '400 g' || s == '400g' || s == '400 gm' || s == '400gm') return '400 g';
+    if (s == '500 g' || s == '500g' || s == '500 gm' || s == '500gm') return '500 g';
+    if (s == '600 g' || s == '600g' || s == '600 gm' || s == '600gm') return '600 g';
+    if (s == '700 g' || s == '700g' || s == '700 gm' || s == '700gm') return '700 g';
     if (s == '1 kg' || s == '1kg' || s == '1.0 kg' || s == '1.0kg' || s == '1.00 kg') return '1 kg';
     if (s == '1.5 kg' || s == '1.5kg') return '1.5 kg';
     if (s == '2 kg' || s == '2kg' || s == '2.0 kg' || s == '2.0kg') return '2 kg';
+    if (s == '3 kg' || s == '3kg' || s == '3.0 kg' || s == '3.0kg') return '3 kg';
     if (s == '5 kg' || s == '5kg' || s == '5.0 kg' || s == '5.0kg') return '5 kg';
+    if (s == '200 ml' || s == '200ml') return '200 ml';
+    if (s == '250 ml' || s == '250ml') return '250 ml';
+    if (s == '300 ml' || s == '300ml') return '300 ml';
+    if (s == '500 ml' || s == '500ml') return '500 ml';
+    if (s == '600 ml' || s == '600ml') return '600 ml';
+    if (s == '750 ml' || s == '750ml') return '750 ml';
+    if (s == '1 l' || s == '1l' || s == '1 liter' || s == '1 litre') return '1 L';
+    if (s == '1.2 l' || s == '1.2l') return '1.2 L';
+    if (s == '1.25 l' || s == '1.25l') return '1.25 L';
+    if (s == '2 l' || s == '2l' || s == '2 liter' || s == '2 litre') return '2 L';
+    if (s == '5 l' || s == '5l' || s == '5 liter' || s == '5 litre') return '5 L';
     if (s == '1 pcs' || s == '1pcs' || s == '1 piece' || s == '1 pc') return '1 pcs';
     return raw.trim();
   }
@@ -2514,70 +2717,43 @@ class AppState extends ChangeNotifier {
   }
 
   bool hasProductVariants(Product product) {
-    if (product.variants != null && product.variants!.length > 1) return true;
-    final grams = parseWeightInGrams(product.unit);
-    if (grams != null) return true;
-    final u = product.unit.toLowerCase();
-    return u.contains('kg') || u.contains('g') || u.contains('gm');
+    return product.variants != null && product.variants!.length > 1;
   }
 
   List<String> getProductUnitOptions(Product product) {
-    final Set<String> options = {};
-
-    // Include all normalized units from explicit variants if available
+    // Always use ONLY the exact variants configured in the database.
+    // Never invent, convert, or inject synthetic units (e.g. never convert pcs -> kg).
     if (product.variants != null && product.variants!.isNotEmpty) {
+      final Set<String> options = {};
       for (final v in product.variants!) {
         final norm = normalizeUnit(v.unit);
         if (norm.isNotEmpty) options.add(norm);
       }
-    }
-
-    final String normBase = normalizeUnit(product.unit);
-    options.add(normBase);
-
-    // If it's a weight-based product (kg or gm), offer standard proportional weights
-    final double? baseGrams = parseWeightInGrams(product.unit);
-    if (baseGrams != null) {
-      if (baseGrams <= 150) {
-        options.addAll(['100g', '250g', '500g', '1 kg']);
-      } else if (baseGrams <= 300) {
-        options.addAll(['250g', '500g', '1 kg', '2 kg']);
-      } else if (baseGrams <= 600) {
-        options.addAll(['250g', '500g', '1 kg', '2 kg']);
-      } else {
-        options.addAll(['500g', '1 kg', '2 kg', '5 kg']);
+      if (options.isNotEmpty) {
+        return options.toList();
       }
     }
 
-    // Sort weight units by grams ascending for clean, logical ordering
-    final List<String> list = options.toList();
-    list.sort((a, b) {
-      final gA = parseWeightInGrams(a);
-      final gB = parseWeightInGrams(b);
-      if (gA != null && gB != null) return gA.compareTo(gB);
-      if (gA != null) return -1;
-      if (gB != null) return 1;
-      return a.compareTo(b);
-    });
-
-    return list.isNotEmpty ? list : [normBase];
+    final String normBase = normalizeUnit(product.unit);
+    return normBase.isNotEmpty ? [normBase] : ['1 pcs'];
   }
 
   String getProductSelectedUnit(Product product) {
-    // 1. If product is already in cart, use the unit that's in the cart!
+    final options = getProductUnitOptions(product);
+
+    // 1. If product is already in cart and its unit is still valid, use the cart unit
     final cartUnit = getCartUnitForProduct(product.id);
-    if (cartUnit != null) {
-      return cartUnit;
+    if (cartUnit != null && options.contains(normalizeUnit(cartUnit))) {
+      return normalizeUnit(cartUnit);
     }
 
-    // 2. If the user previously selected a unit in this session, use it
+    // 2. If the user previously selected a valid unit in this session, use it
     final cached = _selectedProductUnits[product.id];
-    if (cached != null) {
-      return cached;
+    if (cached != null && options.contains(normalizeUnit(cached))) {
+      return normalizeUnit(cached);
     }
 
     // 3. Fallback to default product unit
-    final options = getProductUnitOptions(product);
     final normUnit = normalizeUnit(product.unit);
     if (options.contains(normUnit)) {
       return normUnit;
@@ -2610,6 +2786,15 @@ class AppState extends ChangeNotifier {
       final prices = getProductPriceForUnit(liveProduct, normUnit);
       final double newPrice = prices['price'] ?? liveProduct.price;
       final double newOriginalPrice = prices['originalPrice'] ?? liveProduct.originalPrice;
+      final String newVariantId = getVariantIdForUnit(liveProduct, normUnit);
+      final int maxLimit = getMaxLimitForProduct(liveProduct, selectedUnit: normUnit);
+
+      if (maxLimit <= 0) {
+        notifyListeners();
+        return;
+      }
+
+      final int clampedQty = existingItem.quantity > maxLimit ? maxLimit : existingItem.quantity;
 
       _cart.removeWhere((k, v) =>
           k.startsWith("${liveProduct.id}_") ||
@@ -2619,7 +2804,8 @@ class AppState extends ChangeNotifier {
       final newKey = "${liveProduct.id}_$normUnit";
       _cart[newKey] = CartItem(
         product: liveProduct,
-        quantity: existingItem.quantity,
+        variantId: newVariantId,
+        quantity: clampedQty,
         selectedUnit: normUnit,
         price: newPrice,
         originalPrice: newOriginalPrice,
@@ -2627,7 +2813,12 @@ class AppState extends ChangeNotifier {
       _persistCartLocally();
       final uid = userMobile ?? _supabaseService.currentUserId;
       if (uid.isNotEmpty) {
-        _supabaseService.saveCartItem(uid, liveProduct.id, existingItem.quantity, imageUrl: liveProduct.imageUrl);
+        if (existingItem.variantId.isNotEmpty && existingItem.variantId != newVariantId) {
+          _dbCartSyncTimers[existingItem.variantId]?.cancel();
+          _dbCartSyncTimers.remove(existingItem.variantId);
+          _supabaseService.removeFromCartFromDb(uid, existingItem.variantId);
+        }
+        _scheduleDbCartSync(newVariantId, clampedQty, imageUrl: liveProduct.imageUrl);
       }
     }
     notifyListeners();
@@ -2649,53 +2840,24 @@ class AppState extends ChangeNotifier {
 
     // 1. Check if an explicit variant has an exact match
     if (product.variants != null && product.variants!.isNotEmpty) {
-      final exactMatch = product.variants!.firstWhere(
-        (v) => normalizeUnit(v.unit).toLowerCase() == targetUnit.toLowerCase(),
-        orElse: () => ProductVariantOption(unit: '', price: -1, originalPrice: -1),
-      );
-      if (exactMatch.price > 0) {
-        return {
-          'price': exactMatch.price,
-          'originalPrice': exactMatch.originalPrice > 0 ? exactMatch.originalPrice : exactMatch.price,
-        };
-      }
-    }
-
-    // 2. Dynamic proportional weight calculation for kg and gm
-    final double? targetGrams = parseWeightInGrams(targetUnit);
-    if (targetGrams != null && targetGrams > 0) {
-      double baseGrams = 0;
-      double basePrice = product.price;
-      double baseOriginalPrice = product.originalPrice;
-
-      // First check if base product.unit has grams
-      final double? pGrams = parseWeightInGrams(product.unit);
-      if (pGrams != null && pGrams > 0 && product.price > 0) {
-        baseGrams = pGrams;
-        basePrice = product.price;
-        baseOriginalPrice = product.originalPrice > 0 ? product.originalPrice : product.price;
-      } else if (product.variants != null && product.variants!.isNotEmpty) {
-        // Find reference variant with known weight and price
-        for (final v in product.variants!) {
-          final double? vGrams = parseWeightInGrams(v.unit);
-          if (vGrams != null && vGrams > 0 && v.price > 0) {
-            baseGrams = vGrams;
-            basePrice = v.price;
-            baseOriginalPrice = v.originalPrice > 0 ? v.originalPrice : v.price;
-            break;
-          }
+      for (final v in product.variants!) {
+        if (normalizeUnit(v.unit).toLowerCase() == targetUnit.toLowerCase()) {
+          final double p = v.price > 0 ? v.price : product.price;
+          final double orig = v.originalPrice >= p ? v.originalPrice : p;
+          return {
+            'price': p,
+            'originalPrice': orig,
+          };
         }
       }
-
-      if (baseGrams > 0 && basePrice > 0) {
-        final double ratio = targetGrams / baseGrams;
-        final double dynamicPrice = (basePrice * ratio).roundToDouble();
-        final double dynamicOriginalPrice = (baseOriginalPrice * ratio).roundToDouble();
-        return {
-          'price': dynamicPrice > 0 ? dynamicPrice : 1.0,
-          'originalPrice': dynamicOriginalPrice >= dynamicPrice ? dynamicOriginalPrice : dynamicPrice,
-        };
-      }
+      // Fallback to first variant if targetUnit is not in variants
+      final firstVar = product.variants!.first;
+      final double p = firstVar.price > 0 ? firstVar.price : product.price;
+      final double orig = firstVar.originalPrice >= p ? firstVar.originalPrice : p;
+      return {
+        'price': p,
+        'originalPrice': orig,
+      };
     }
 
     // Fallback: return default base price
@@ -2712,26 +2874,37 @@ class AppState extends ChangeNotifier {
 
     final String unit = normalizeUnit(selectedUnit ?? getProductSelectedUnit(liveProduct));
     final String key = "${liveProduct.id}_$unit";
-    final int maxLimit = getMaxLimitForProduct(liveProduct);
-    final int safeQty = targetQty > maxLimit ? maxLimit : targetQty;
+    final int maxLimit = getMaxLimitForProduct(liveProduct, selectedUnit: unit);
+    final int safeQty = maxLimit <= 0 ? 0 : (targetQty > maxLimit ? maxLimit : targetQty);
+    final String variantId = getVariantIdForUnit(liveProduct, unit);
 
-    // Clean up any other unit entries for this product
-    _cart.removeWhere((k, v) =>
-        (k.startsWith("${liveProduct.id}_") ||
-            v.product.id == liveProduct.id ||
-            (v.product.productId.isNotEmpty && v.product.productId == liveProduct.id)) &&
-        k != key);
+    // Clean up any other unit entries for this product (and remove their old variant_id from DB)
+    final List<String> removedVariantIds = [];
+    _cart.removeWhere((k, v) {
+      final matches = (k.startsWith("${liveProduct.id}_") ||
+              v.product.id == liveProduct.id ||
+              (v.product.productId.isNotEmpty && v.product.productId == liveProduct.id)) &&
+          k != key;
+      if (matches && v.variantId.isNotEmpty) {
+        removedVariantIds.add(v.variantId);
+      }
+      return matches;
+    });
 
     final prices = getProductPriceForUnit(liveProduct, unit);
     final double freshPrice = prices['price'] ?? liveProduct.price;
     final double freshOrigPrice = prices['originalPrice'] ?? liveProduct.originalPrice;
 
     if (safeQty <= 0) {
-      _cart.remove(key);
+      final removed = _cart.remove(key);
+      if (removed != null && removed.variantId.isNotEmpty) {
+        removedVariantIds.add(removed.variantId);
+      }
     } else {
       if (_cart.containsKey(key)) {
         _cart[key] = _cart[key]!.copyWith(
           product: liveProduct,
+          variantId: variantId,
           quantity: safeQty,
           price: freshPrice,
           originalPrice: freshOrigPrice,
@@ -2739,6 +2912,7 @@ class AppState extends ChangeNotifier {
       } else {
         _cart[key] = CartItem(
           product: liveProduct,
+          variantId: variantId,
           quantity: safeQty,
           selectedUnit: unit,
           price: freshPrice,
@@ -2749,26 +2923,34 @@ class AppState extends ChangeNotifier {
     _persistCartLocally();
     final uid = userMobile ?? _supabaseService.currentUserId;
     if (uid.isNotEmpty) {
-      if (safeQty <= 0) {
-        _supabaseService.removeFromCartFromDb(uid, liveProduct.id);
-      } else {
-        _supabaseService.saveCartItem(uid, liveProduct.id, safeQty, imageUrl: liveProduct.imageUrl);
+      for (final oldVid in removedVariantIds) {
+        if (oldVid != variantId) {
+          _dbCartSyncTimers[oldVid]?.cancel();
+          _dbCartSyncTimers.remove(oldVid);
+          _supabaseService.removeFromCartFromDb(uid, oldVid);
+        }
       }
+      _scheduleDbCartSync(variantId, safeQty, imageUrl: liveProduct.imageUrl);
     }
     _couponRemovedManually = false;
     notifyListeners();
   }
 
-  void addToCart(Product product, {String? selectedUnit, double? price, double? originalPrice}) {
-    if (_outOfStockProductIds.contains(product.id)) return;
-
+  bool addToCart(Product product, {String? selectedUnit, double? price, double? originalPrice}) {
     final liveProduct = findProductById(product.id) ??
         (product.productId.isNotEmpty ? findProductById(product.productId) : null) ??
         product;
 
+    if (_outOfStockProductIds.contains(product.id) || _outOfStockProductIds.contains(liveProduct.id)) {
+      return false;
+    }
+
     final String unit = normalizeUnit(selectedUnit ?? getProductSelectedUnit(liveProduct));
     final String key = "${liveProduct.id}_$unit";
-    final int maxLimit = getMaxLimitForProduct(liveProduct);
+    final int maxLimit = getMaxLimitForProduct(liveProduct, selectedUnit: unit);
+    if (maxLimit <= 0) return false;
+
+    final String variantId = getVariantIdForUnit(liveProduct, unit);
 
     // Save as active selected unit globally across all screens
     _selectedProductUnits[liveProduct.id] = unit;
@@ -2786,10 +2968,12 @@ class AppState extends ChangeNotifier {
       final oldKey = "${liveProduct.id}_$existingCartUnit";
       final oldItem = _cart.remove(oldKey);
       final int preservedQty = oldItem != null ? oldItem.quantity : 1;
+      final int nextQty = preservedQty < maxLimit ? preservedQty + 1 : maxLimit;
 
       _cart[key] = CartItem(
         product: liveProduct,
-        quantity: preservedQty < maxLimit ? preservedQty + 1 : maxLimit,
+        variantId: variantId,
+        quantity: nextQty,
         selectedUnit: unit,
         price: freshPrice,
         originalPrice: freshOrigPrice,
@@ -2797,19 +2981,28 @@ class AppState extends ChangeNotifier {
       _persistCartLocally();
       final uid = userMobile ?? _supabaseService.currentUserId;
       if (uid.isNotEmpty) {
-        final int newQty = _cart[key]?.quantity ?? 0;
-        _supabaseService.saveCartItem(uid, liveProduct.id, newQty, imageUrl: liveProduct.imageUrl);
+        if (oldItem != null && oldItem.variantId.isNotEmpty && oldItem.variantId != variantId) {
+          _dbCartSyncTimers[oldItem.variantId]?.cancel();
+          _dbCartSyncTimers.remove(oldItem.variantId);
+          _supabaseService.removeFromCartFromDb(uid, oldItem.variantId);
+        }
+        _scheduleDbCartSync(variantId, nextQty, imageUrl: liveProduct.imageUrl);
       }
       _couponRemovedManually = false;
       notifyListeners();
-      return;
+      return true;
     }
 
     if (_cart.containsKey(key)) {
       final existing = _cart[key]!;
-      final int newQty = existing.quantity < maxLimit ? existing.quantity + 1 : maxLimit;
+      if (existing.quantity >= maxLimit) {
+        // Already at max allowed / available stock limit
+        return false;
+      }
+      final int newQty = existing.quantity + 1;
       _cart[key] = existing.copyWith(
         product: liveProduct,
+        variantId: variantId,
         quantity: newQty,
         price: freshPrice,
         originalPrice: freshOrigPrice,
@@ -2817,6 +3010,7 @@ class AppState extends ChangeNotifier {
     } else {
       _cart[key] = CartItem(
         product: liveProduct,
+        variantId: variantId,
         quantity: 1,
         selectedUnit: unit,
         price: freshPrice,
@@ -2824,41 +3018,45 @@ class AppState extends ChangeNotifier {
       );
     }
     _persistCartLocally();
-    final uid = userMobile ?? _supabaseService.currentUserId;
-    if (uid.isNotEmpty) {
-      final int newQty = _cart[key]?.quantity ?? 0;
-      if (newQty > 0) {
-        _supabaseService.saveCartItem(uid, liveProduct.id, newQty, imageUrl: liveProduct.imageUrl);
-      }
+    final int newQty = _cart[key]?.quantity ?? 0;
+    if (newQty > 0) {
+      _scheduleDbCartSync(variantId, newQty, imageUrl: liveProduct.imageUrl);
     }
     _couponRemovedManually = false;
     notifyListeners();
+    return true;
   }
 
   void removeFromCart(Product product, {String? selectedUnit}) {
-    final String unit = normalizeUnit(selectedUnit ?? getProductSelectedUnit(product));
-    String key = "${product.id}_$unit";
+    final liveProduct = findProductById(product.id) ??
+        (product.productId.isNotEmpty ? findProductById(product.productId) : null) ??
+        product;
+    final String unit = normalizeUnit(selectedUnit ?? getProductSelectedUnit(liveProduct));
+    String key = "${liveProduct.id}_$unit";
 
     // Fallback: if not found by this key, check if product exists under another unit key
     if (!_cart.containsKey(key)) {
-      final inCartUnit = getCartUnitForProduct(product.id);
+      final inCartUnit = getCartUnitForProduct(liveProduct.id) ?? getCartUnitForProduct(product.id);
       if (inCartUnit != null) {
-        key = "${product.id}_$inCartUnit";
+        key = "${liveProduct.id}_$inCartUnit";
+        if (!_cart.containsKey(key)) {
+          key = "${product.id}_$inCartUnit";
+        }
       } else {
         return;
       }
     }
+    if (!_cart.containsKey(key)) return;
 
+    final existing = _cart[key]!;
+    final String existingVariantId = existing.variantId.isNotEmpty ? existing.variantId : liveProduct.id;
     int newQty = 0;
-    if (_cart[key]!.quantity > 1) {
-      final existing = _cart[key]!;
-      final liveProduct = findProductById(product.id) ??
-          (product.productId.isNotEmpty ? findProductById(product.productId) : null) ??
-          existing.product;
+    if (existing.quantity > 1) {
       final prices = getProductPriceForUnit(liveProduct, existing.selectedUnit);
       newQty = existing.quantity - 1;
       _cart[key] = existing.copyWith(
         product: liveProduct,
+        variantId: existingVariantId,
         quantity: newQty,
         price: prices['price'] ?? liveProduct.price,
         originalPrice: prices['originalPrice'] ?? liveProduct.originalPrice,
@@ -2867,33 +3065,30 @@ class AppState extends ChangeNotifier {
       _cart.remove(key);
     }
     _persistCartLocally();
-    final uid = userMobile ?? _supabaseService.currentUserId;
-    if (uid.isNotEmpty) {
-      if (newQty > 0) {
-        _supabaseService.saveCartItem(uid, product.id, newQty, imageUrl: product.imageUrl);
-      } else {
-        _supabaseService.removeFromCartFromDb(uid, product.id);
-      }
-    }
+    _scheduleDbCartSync(existingVariantId, newQty, imageUrl: liveProduct.imageUrl);
     _couponRemovedManually = false;
     notifyListeners();
   }
 
   void deleteFromCart(Product product, {String? selectedUnit}) {
-    final String unit = normalizeUnit(selectedUnit ?? getProductSelectedUnit(product));
-    String key = "${product.id}_$unit";
+    final liveProduct = findProductById(product.id) ??
+        (product.productId.isNotEmpty ? findProductById(product.productId) : null) ??
+        product;
+    final String unit = normalizeUnit(selectedUnit ?? getProductSelectedUnit(liveProduct));
+    String key = "${liveProduct.id}_$unit";
     if (!_cart.containsKey(key)) {
-      final inCartUnit = getCartUnitForProduct(product.id);
+      final inCartUnit = getCartUnitForProduct(liveProduct.id) ?? getCartUnitForProduct(product.id);
       if (inCartUnit != null) {
-        key = "${product.id}_$inCartUnit";
+        key = "${liveProduct.id}_$inCartUnit";
+        if (!_cart.containsKey(key)) {
+          key = "${product.id}_$inCartUnit";
+        }
       }
     }
-    _cart.remove(key);
+    final removed = _cart.remove(key);
     _persistCartLocally();
-    final uid = userMobile ?? _supabaseService.currentUserId;
-    if (uid.isNotEmpty) {
-      _supabaseService.removeFromCartFromDb(uid, product.id);
-    }
+    final String vid = (removed != null && removed.variantId.isNotEmpty) ? removed.variantId : liveProduct.id;
+    _scheduleDbCartSync(vid, 0);
     _couponRemovedManually = false;
     notifyListeners();
   }
@@ -3023,9 +3218,9 @@ class AppState extends ChangeNotifier {
     if (!_supabaseService.isSupabaseAvailable) return null;
 
     try {
-      // Use real product/variant IDs from cart items, NOT composite map keys with '_unit'
+      // Use real variant IDs from cart items
       final List<String> variantIds = _cart.values
-          .map((item) => item.product.id)
+          .map((item) => item.variantId.isNotEmpty ? item.variantId : item.product.id)
           .where((id) => id.isNotEmpty)
           .toSet()
           .toList();
@@ -3059,7 +3254,8 @@ class AppState extends ChangeNotifier {
         final cartItem = _cart[cartKey];
         if (cartItem == null) continue;
 
-        final dbRow = dbVariants[cartItem.product.id];
+        final String lookupId = cartItem.variantId.isNotEmpty ? cartItem.variantId : cartItem.product.id;
+        final dbRow = dbVariants[lookupId];
         if (dbRow == null) {
           continue;
         }
@@ -3076,15 +3272,27 @@ class AppState extends ChangeNotifier {
         if (isSoldOut) {
           _cart.remove(cartKey);
           cartUpdated = true;
-          messages.add("${cartItem.product.name} is currently out of stock.");
+          messages.add("${cartItem.product.name} (${cartItem.selectedUnit}) is currently out of stock.");
           continue;
         }
 
         if (cartItem.quantity > stockTotal && stockTotal > 0) {
           cartItem.quantity = stockTotal;
           cartUpdated = true;
-          messages.add("Only $stockTotal units of ${cartItem.product.name} are available.");
-          continue;
+          messages.add("Only $stockTotal units of ${cartItem.product.name} (${cartItem.selectedUnit}) are available.");
+        }
+
+        // Verify live selling price & MRP against database
+        final double dbPrice = double.tryParse(dbRow['selling_price']?.toString() ?? '') ?? cartItem.price;
+        final double dbMrp = double.tryParse(dbRow['mrp']?.toString() ?? '') ?? cartItem.originalPrice;
+        final double safeMrp = dbMrp >= dbPrice ? dbMrp : dbPrice;
+        if (dbPrice > 0 && ((cartItem.price - dbPrice).abs() > 0.01 || (cartItem.originalPrice - safeMrp).abs() > 0.01)) {
+          _cart[cartKey] = cartItem.copyWith(
+            price: dbPrice,
+            originalPrice: safeMrp,
+          );
+          cartUpdated = true;
+          messages.add("Price updated for ${cartItem.product.name} (${cartItem.selectedUnit}) to ₹${dbPrice.toStringAsFixed(0)}.");
         }
       }
 
@@ -3109,11 +3317,22 @@ class AppState extends ChangeNotifier {
 
   void placeOrder(String paymentMethod, {String? instructions, double? customAmount, String? customOrderId}) {
     if (_cart.isEmpty) return;
+    if (customOrderId != null && _orders.any((o) => o.id == customOrderId)) {
+      return; // Prevent duplicate order placement
+    }
 
+    // Cancel any pending debounced cart DB writes so they cannot race with clearCartFromDb
+    _cancelAllDbCartSyncTimers();
+
+    // Capture totals, fees, wallet deduction & items BEFORE clearing _cart
     final double walletUsed = walletDeduction;
+    final double liveDeliveryFee = activeDeliveryFee;
+    final double amount = customAmount ?? cartTotal;
+    final List<CartItem> itemsSnapshot = List<CartItem>.from(_cart.values);
     final uid = userMobile ?? _supabaseService.currentUserId;
+
     if (_useWallet && walletUsed > 0) {
-      _walletBalance -= walletUsed;
+      _walletBalance = (_walletBalance - walletUsed).clamp(0.0, double.infinity);
       _useWallet = false;
       SharedPreferences.getInstance().then((prefs) {
         prefs.setDouble('wallet_balance', _walletBalance);
@@ -3138,7 +3357,6 @@ class AppState extends ChangeNotifier {
 
     final String newOrderId = customOrderId ??
         'SW${(DateTime.now().millisecondsSinceEpoch % 10000000000).toString().padLeft(10, '0')}';
-    final double amount = customAmount ?? cartTotal;
     final String devTime = _selectedDeliverySlot != null
         ? 'Scheduled: $_selectedDeliverySlot'
         : (instructions != null && instructions.trim().isNotEmpty)
@@ -3176,7 +3394,7 @@ class AppState extends ChangeNotifier {
       id: newOrderId,
       date: DateTime.now(),
       status: 'placed',
-      items: List<CartItem>.from(cartItems),
+      items: itemsSnapshot,
       totalAmount: amount,
       deliveryTime: devTime,
       paymentMethod: normPaymentMethod,
@@ -3190,6 +3408,8 @@ class AppState extends ChangeNotifier {
     _cart.clear();
     _isStorePickup = false;
     _selectedDeliverySlot = null;
+    _appliedCouponCode = null;
+    _couponRemovedManually = false;
     _persistCartLocally();
     notifyListeners();
 
@@ -3220,7 +3440,7 @@ class AppState extends ChangeNotifier {
       newOrder,
       addressId,
       paymentMethod: normPaymentMethod,
-      deliveryFee: activeDeliveryFee,
+      deliveryFee: liveDeliveryFee,
       deliveryAddress: deliveryAddressText,
     );
   }
@@ -3334,11 +3554,16 @@ class AppState extends ChangeNotifier {
     }
   }
 
-  bool isProductInStock(String productId) {
+  bool isProductInStock(String productId, {String? selectedUnit}) {
     if (_outOfStockProductIds.contains(productId)) return false;
     for (var p in _products) {
-      if (p.id == productId || p.productId == productId) {
-        return !p.isSoldOut;
+      if (p.id == productId || p.productId == productId || (p.variants != null && p.variants!.any((v) => v.id == productId))) {
+        if (p.isSoldOut || _outOfStockProductIds.contains(p.id)) return false;
+        if (selectedUnit != null && p.variants != null && p.variants!.isNotEmpty) {
+          final v = findVariantOption(p, selectedUnit);
+          if (v != null) return v.stock > 0;
+        }
+        return true;
       }
     }
     return true;
@@ -3388,6 +3613,7 @@ class AppState extends ChangeNotifier {
       final List<String> cartData = _cart.values.map((item) {
         return json.encode({
           'product_id': item.product.id,
+          'variant_id': item.variantId,
           'quantity': item.quantity,
           'selected_unit': item.selectedUnit,
           'price': item.price,
@@ -3408,17 +3634,26 @@ class AppState extends ChangeNotifier {
         _cart.clear();
         for (final itemStr in cartData) {
           final Map<String, dynamic> itemMap = json.decode(itemStr) as Map<String, dynamic>;
-          final String prodId = itemMap['product_id'] as String;
+          final String prodId = (itemMap['product_id'] ?? '') as String;
+          final String? savedVarId = itemMap['variant_id'] as String?;
           final int qty = itemMap['quantity'] as int;
-          final String unit = itemMap['selected_unit'] as String;
+          final String rawUnit = (itemMap['selected_unit'] ?? '') as String;
 
-          final Product? prod = findProductById(prodId);
+          final Product? prod = (savedVarId != null && savedVarId.isNotEmpty ? findProductById(savedVarId) : null) ??
+              findProductById(prodId);
 
           if (prod != null) {
+            final options = getProductUnitOptions(prod);
+            final normRaw = normalizeUnit(rawUnit);
+            final String unit = options.contains(normRaw)
+                ? normRaw
+                : (options.isNotEmpty ? options.first : normalizeUnit(prod.unit));
+            final String variantId = getVariantIdForUnit(prod, unit);
             final String key = "${prod.id}_$unit";
             final prices = getProductPriceForUnit(prod, unit);
             _cart[key] = CartItem(
               product: prod,
+              variantId: variantId,
               quantity: qty,
               selectedUnit: unit,
               price: prices['price'] ?? prod.price,
@@ -3445,13 +3680,23 @@ class AppState extends ChangeNotifier {
             // Only add if this product is not already present in the cart under any unit
             final inCartUnit = getCartUnitForProduct(prod.id);
             if (inCartUnit == null) {
-              final String unit = normalizeUnit(prod.unit);
-              final String key = "${prod.id}_$unit";
-              final prices = getProductPriceForUnit(prod, unit);
+              // Match exact variant unit if varId matches one of prod.variants
+              String matchedUnit = normalizeUnit(prod.unit);
+              if (prod.variants != null) {
+                for (final v in prod.variants!) {
+                  if (v.id == varId) {
+                    matchedUnit = normalizeUnit(v.unit);
+                    break;
+                  }
+                }
+              }
+              final String key = "${prod.id}_$matchedUnit";
+              final prices = getProductPriceForUnit(prod, matchedUnit);
               _cart[key] = CartItem(
                 product: prod,
+                variantId: varId,
                 quantity: qty,
-                selectedUnit: unit,
+                selectedUnit: matchedUnit,
                 price: prices['price'] ?? prod.price,
                 originalPrice: prices['originalPrice'] ?? prod.originalPrice,
               );
@@ -3466,6 +3711,7 @@ class AppState extends ChangeNotifier {
 
   @override
   void dispose() {
+    _cancelAllDbCartSyncTimers();
     _stockSub?.cancel();
     _addressesSub?.cancel();
     _heartbeatTimer?.cancel();

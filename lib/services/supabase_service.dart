@@ -258,10 +258,17 @@ class SupabaseService {
         final catData = row['categories'];
         final String categoryName = catData != null ? (catData['name'] ?? 'All') : 'All';
 
-        final List<dynamic> variantsData = row['product_variants'] as List<dynamic>? ?? [];
-        if (variantsData.isEmpty) {
+        final List<dynamic> rawVariantsData = row['product_variants'] as List<dynamic>? ?? [];
+        if (rawVariantsData.isEmpty) {
           continue;
         }
+        // Sort variants deterministically by selling_price ascending so primaryVariant is consistent
+        final List<dynamic> variantsData = List<dynamic>.from(rawVariantsData)
+          ..sort((a, b) {
+            final double pA = double.tryParse(a['selling_price']?.toString() ?? '0') ?? 0.0;
+            final double pB = double.tryParse(b['selling_price']?.toString() ?? '0') ?? 0.0;
+            return pA.compareTo(pB);
+          });
 
         final String parentId = row['id'].toString();
         final bool isOrganicProduct = organicProductIds.contains(parentId) || (row['is_organic'] ?? false);
@@ -280,9 +287,11 @@ class SupabaseService {
           totalStock += vStock;
 
           variantOptions.add(ProductVariantOption(
+            id: vRow['id']?.toString() ?? '',
             unit: unitStr,
             price: sPrice,
             originalPrice: mrp > 0 ? mrp : sPrice,
+            stock: vStock,
           ));
         }
 
@@ -661,13 +670,15 @@ class SupabaseService {
 
       // 2. Insert child Order Items (include denormalized fields for admin invoices)
       final List<Map<String, dynamic>> itemsList = order.items.map((item) {
-        final String effectiveUnit = item.selectedUnit.isNotEmpty ? item.selectedUnit : item.product.unit;
-        final unitParts = effectiveUnit.trim().split(RegExp(r'\s+'));
-        final weight = unitParts.isNotEmpty ? unitParts.first : '1';
-        final unit = unitParts.length > 1 ? unitParts.sublist(1).join(' ') : (effectiveUnit.isNotEmpty ? effectiveUnit : 'pcs');
+        final String effectiveUnit = (item.selectedUnit.isNotEmpty ? item.selectedUnit : item.product.unit).trim();
+        final match = RegExp(r'^([\d.]+)\s*(.*)$').firstMatch(effectiveUnit);
+        final weight = match != null && match.group(1)!.isNotEmpty ? match.group(1)! : '1';
+        final parsedUnit = match != null ? match.group(2)!.trim() : '';
+        final unit = parsedUnit.isNotEmpty ? parsedUnit : (effectiveUnit.isNotEmpty ? effectiveUnit : 'pcs');
+        final String resolvedVariantId = item.variantId.isNotEmpty ? item.variantId : item.product.id;
         return {
           'order_id': order.id,
-          'variant_id': item.product.id,
+          'variant_id': resolvedVariantId,
           'quantity': item.quantity,
           'price': item.price,
           'product_name': item.product.name,
@@ -679,13 +690,14 @@ class SupabaseService {
       await client!.from('order_items').insert(itemsList);
       print("Placed order in Supabase successfully.");
 
-      // 3. Auto-deduct stock in product_variants
+      // 3. Auto-deduct stock in product_variants using the exact selected variantId
       for (var item in order.items) {
+        final String resolvedVariantId = item.variantId.isNotEmpty ? item.variantId : item.product.id;
         try {
           final varRes = await client!
               .from('product_variants')
               .select('stock_total')
-              .eq('id', item.product.id)
+              .eq('id', resolvedVariantId)
               .maybeSingle();
           if (varRes != null) {
             final int currentStock = int.tryParse(varRes['stock_total']?.toString() ?? '0') ?? 0;
@@ -693,10 +705,10 @@ class SupabaseService {
             await client!
                 .from('product_variants')
                 .update({'stock_total': newStock})
-                .eq('id', item.product.id);
+                .eq('id', resolvedVariantId);
           }
         } catch (e) {
-          print("Stock deduction error for ${item.product.id}: $e");
+          print("Stock deduction error for $resolvedVariantId: $e");
         }
       }
     } catch (e) {
