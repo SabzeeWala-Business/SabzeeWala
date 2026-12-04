@@ -1,4 +1,5 @@
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:provider/provider.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import '../constants/colors.dart';
@@ -20,8 +21,22 @@ class SearchScreen extends StatefulWidget {
 
 class _SearchScreenState extends State<SearchScreen> {
   final TextEditingController _queryController = TextEditingController();
+  final FocusNode _searchFocusNode = FocusNode();
+  bool _hasAutoFocusedOnEntry = false;
   String _searchQuery = "";
   List<String> _recentSearches = [];
+
+  void _activateSearchKeyboard() {
+    if (!mounted) return;
+    final route = ModalRoute.of(context);
+    if (route != null && !route.isCurrent) return;
+    if (!_searchFocusNode.hasFocus) {
+      FocusScope.of(context).requestFocus(_searchFocusNode);
+    }
+    SystemChannels.textInput
+        .invokeMethod<void>('TextInput.show')
+        .catchError((_) {});
+  }
 
   void _loadRecentSearches() async {
     final prefs = await SharedPreferences.getInstance();
@@ -176,10 +191,16 @@ class _SearchScreenState extends State<SearchScreen> {
     super.initState();
     _updateSearchActivity(_searchQuery);
     _loadRecentSearches();
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted || _hasAutoFocusedOnEntry) return;
+      _hasAutoFocusedOnEntry = true;
+      _activateSearchKeyboard();
+    });
   }
 
   @override
   void dispose() {
+    _searchFocusNode.dispose();
     _queryController.dispose();
     super.dispose();
   }
@@ -302,6 +323,10 @@ class _SearchScreenState extends State<SearchScreen> {
             ),
             child: TextField(
               controller: _queryController,
+              focusNode: _searchFocusNode,
+              autofocus: true,
+              textInputAction: TextInputAction.search,
+              onTap: _activateSearchKeyboard,
               onChanged: (val) {
                 setState(() {
                   _searchQuery = val.trim();

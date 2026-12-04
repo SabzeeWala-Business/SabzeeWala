@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'package:flutter/material.dart';
 import 'package:provider/provider.dart';
 import '../constants/colors.dart';
@@ -17,17 +18,27 @@ class OrdersScreen extends StatefulWidget {
 
 class _OrdersScreenState extends State<OrdersScreen> with SingleTickerProviderStateMixin {
   late TabController _tabController;
+  Timer? _windowTicker;
 
   @override
   void initState() {
     super.initState();
     _tabController = TabController(length: 4, vsync: this);
+    _windowTicker = Timer.periodic(const Duration(seconds: 1), (_) {
+      if (mounted) setState(() {});
+    });
   }
 
   @override
   void dispose() {
+    _windowTicker?.cancel();
     _tabController.dispose();
     super.dispose();
+  }
+
+  String _formatRemainingMmSs(Duration d) {
+    final int secs = d.inSeconds.clamp(0, 600);
+    return '${(secs ~/ 60).toString().padLeft(2, '0')}:${(secs % 60).toString().padLeft(2, '0')}';
   }
 
   @override
@@ -177,6 +188,34 @@ class _OrdersScreenState extends State<OrdersScreen> with SingleTickerProviderSt
                                 fontWeight: FontWeight.w500,
                               ),
                             ),
+                            if (order.isWithinCancellationWindow()) ...[
+                              const SizedBox(height: 4),
+                              Text(
+                                'Cancel window: ${_formatRemainingMmSs(Order.remainingCancellationWindow(order.date))}',
+                                style: TextStyle(
+                                  fontSize: 11,
+                                  fontWeight: FontWeight.w700,
+                                  color: Colors.amber.shade900,
+                                ),
+                              ),
+                            ] else if (order.status.toLowerCase() == 'cancelled' &&
+                                (order.refundStatus.isNotEmpty ||
+                                    order.paymentStatus.toLowerCase() == 'refunded')) ...[
+                              const SizedBox(height: 4),
+                              Text(
+                                'Refund: ${order.refundStatus.isNotEmpty ? order.refundStatus : 'REFUND_SUCCESS'}',
+                                style: TextStyle(
+                                  fontSize: 11,
+                                  fontWeight: FontWeight.w700,
+                                  color: (order.refundStatus == 'REFUND_SUCCESS' ||
+                                          order.paymentStatus.toLowerCase() == 'refunded')
+                                      ? Colors.green.shade700
+                                      : order.refundStatus == 'REFUND_FAILED'
+                                          ? Colors.red.shade700
+                                          : Colors.blue.shade700,
+                                ),
+                              ),
+                            ],
                           ],
                         ),
                         Row(
@@ -236,28 +275,33 @@ class _OrdersScreenState extends State<OrdersScreen> with SingleTickerProviderSt
 
         // Support Footer
         Container(
-          padding: const EdgeInsets.all(16),
           color: Colors.white,
           alignment: Alignment.center,
-          child: InkWell(
-            onTap: () => _showSupportDialog(context),
-            child: Row(
-              mainAxisAlignment: MainAxisAlignment.center,
-              children: [
-                const Text(
-                  "Can't find your order? ",
-                  style: TextStyle(color: AppColors.textLight, fontSize: 13),
+          child: SafeArea(
+            top: false,
+            child: Padding(
+              padding: const EdgeInsets.all(16),
+              child: InkWell(
+                onTap: () => _showSupportDialog(context),
+                child: Row(
+                  mainAxisAlignment: MainAxisAlignment.center,
+                  children: [
+                    const Text(
+                      "Can't find your order? ",
+                      style: TextStyle(color: AppColors.textLight, fontSize: 13),
+                    ),
+                    Text(
+                      "Contact Support",
+                      style: TextStyle(
+                        color: AppColors.primary,
+                        fontWeight: FontWeight.bold,
+                        fontSize: 13,
+                        decoration: TextDecoration.underline,
+                      ),
+                    ),
+                  ],
                 ),
-                Text(
-                  "Contact Support",
-                  style: TextStyle(
-                    color: AppColors.primary,
-                    fontWeight: FontWeight.bold,
-                    fontSize: 13,
-                    decoration: TextDecoration.underline,
-                  ),
-                ),
-              ],
+              ),
             ),
           ),
         ),

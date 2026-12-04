@@ -20,8 +20,10 @@ import SuppliersPage from './pages/SuppliersPage';
 import PurchaseOrdersPage from './pages/PurchaseOrdersPage';
 import CouponsPage from './pages/CouponsPage';
 import CustomerSupportPage from './pages/CustomerSupportPage';
-import OptionalCrudPage from './pages/OptionalCrudPage';
 import NotificationsPage from './pages/NotificationsPage';
+import ReviewsPage from './pages/ReviewsPage';
+import RefundsPage from './pages/RefundsPage';
+import ReturnsPage from './pages/ReturnsPage';
 import AdminAccessPage from './pages/AdminAccessPage';
 import { hasPermission, getRoleBadge, normalizeRole } from './utils/rbac';
 
@@ -374,82 +376,13 @@ export default function App() {
       case 'notifications':
         return <NotificationsPage />;
       case 'reviews':
-        return (
-          <OptionalCrudPage
-            title="Reviews"
-            subtitle="Approve / reject product ratings"
-            table="reviews"
-            fields={[
-              { key: 'product_name', label: 'Product', required: true },
-              { key: 'rating', label: 'Rating', type: 'number', required: true },
-              { key: 'comment', label: 'Comment', type: 'textarea' },
-              {
-                key: 'status',
-                label: 'Status',
-                type: 'select',
-                options: ['pending', 'approved', 'rejected'],
-                defaultValue: 'pending',
-              },
-            ]}
-            columns={[
-              { key: 'product_name', label: 'Product' },
-              { key: 'rating', label: 'Rating' },
-              { key: 'status', label: 'Status' },
-            ]}
-          />
-        );
+        return <ReviewsPage />;
       case 'support':
         return <CustomerSupportPage />;
       case 'refunds':
-        return (
-          <OptionalCrudPage
-            title="Refunds"
-            subtitle="Refund requests"
-            table="refunds"
-            fields={[
-              { key: 'order_id', label: 'Order ID', required: true },
-              { key: 'amount', label: 'Amount', type: 'number', required: true },
-              {
-                key: 'status',
-                label: 'Status',
-                type: 'select',
-                options: ['requested', 'approved', 'rejected', 'processed'],
-                defaultValue: 'requested',
-              },
-              { key: 'mode', label: 'Mode', type: 'select', options: ['gateway', 'manual'], defaultValue: 'manual' },
-            ]}
-            columns={[
-              { key: 'order_id', label: 'Order' },
-              { key: 'amount', label: 'Amount' },
-              { key: 'status', label: 'Status' },
-              { key: 'mode', label: 'Mode' },
-            ]}
-          />
-        );
+        return <RefundsPage />;
       case 'returns':
-        return (
-          <OptionalCrudPage
-            title="Returns"
-            subtitle="Return requests · restock"
-            table="returns"
-            fields={[
-              { key: 'order_id', label: 'Order ID', required: true },
-              { key: 'reason', label: 'Reason', type: 'textarea' },
-              {
-                key: 'status',
-                label: 'Status',
-                type: 'select',
-                options: ['requested', 'approved', 'rejected', 'restocked'],
-                defaultValue: 'requested',
-              },
-            ]}
-            columns={[
-              { key: 'order_id', label: 'Order' },
-              { key: 'reason', label: 'Reason' },
-              { key: 'status', label: 'Status' },
-            ]}
-          />
-        );
+        return <ReturnsPage />;
       case 'roles':
         return <AdminAccessPage currentAdmin={adminProfile} />;
       default:

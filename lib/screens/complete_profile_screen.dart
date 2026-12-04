@@ -25,6 +25,7 @@ class _CompleteProfileScreenState extends State<CompleteProfileScreen> {
   final TextEditingController _pinCodeController = TextEditingController();
 
   bool _isLoading = false;
+  bool _isFetchingLocation = false;
 
   @override
   void initState() {
@@ -33,11 +34,9 @@ class _CompleteProfileScreenState extends State<CompleteProfileScreen> {
     final appState = Provider.of<AppState>(context, listen: false);
     _nameController.text = appState.userName != 'User Name' ? appState.userName : '';
     _emailController.text = appState.userEmail != 'user@example.com' ? appState.userEmail : '';
-    _addressTitleController.text = 'Home';
-    _cityController.text = 'Darbhanga';
-    _pinCodeController.text = '846004';
-    
-    // Fetch existing details/addresses on load
+
+    // Keep all address fields blank for genuinely new customers;
+    // only prefill if an existing saved address already exists.
     _fetchExistingDetails();
   }
 
@@ -55,23 +54,71 @@ class _CompleteProfileScreenState extends State<CompleteProfileScreen> {
 
   void _fetchExistingDetails() async {
     final appState = Provider.of<AppState>(context, listen: false);
+
+    // Check if appState already has a real saved address (never use synthetic default placeholders)
+    final realSaved = appState.addresses
+        .where((a) => a.id != 'default_location_addr' && a.addressLine.trim().isNotEmpty)
+        .toList();
+    if (realSaved.isNotEmpty) {
+      final addr = realSaved.firstWhere((a) => a.isSelected, orElse: () => realSaved.first);
+      _prefillAddress(addr);
+      return;
+    }
+
     final mobile = appState.userMobile;
     if (mobile == null || mobile.isEmpty) return;
 
-    // Check if appState already has synced address
-    if (appState.addresses.isNotEmpty) {
-      final addr = appState.addresses.firstWhere((a) => a.isSelected, orElse: () => appState.addresses.first);
-      _prefillAddress(addr);
-    } else {
-      // Fetch from Supabase directly
-      try {
-        final addresses = await SupabaseService().getAddresses(mobile);
-        if (addresses.isNotEmpty && mounted) {
-          final addr = addresses.firstWhere((a) => a.isSelected, orElse: () => addresses.first);
-          _prefillAddress(addr);
+    // Fetch from Supabase directly for returning customers
+    try {
+      final addresses = await SupabaseService().getAddresses(mobile);
+      final realDbSaved = addresses
+          .where((a) => a.id != 'default_location_addr' && a.addressLine.trim().isNotEmpty)
+          .toList();
+      if (realDbSaved.isNotEmpty && mounted) {
+        final addr = realDbSaved.firstWhere((a) => a.isSelected, orElse: () => realDbSaved.first);
+        _prefillAddress(addr);
+      }
+    } catch (e) {
+      print("Error fetching existing address: $e");
+    }
+  }
+
+  Future<void> _useCurrentLocation() async {
+    if (_isFetchingLocation) return;
+    setState(() => _isFetchingLocation = true);
+    try {
+      final appState = Provider.of<AppState>(context, listen: false);
+      final details = await appState.fetchLiveLocationDetails();
+      if (!mounted) return;
+      setState(() {
+        if ((details['addressLine'] ?? '').isNotEmpty) {
+          _addressLineController.text = details['addressLine']!;
         }
-      } catch (e) {
-        print("Error fetching existing address: $e");
+        if ((details['city'] ?? '').isNotEmpty) {
+          _cityController.text = details['city']!;
+        }
+        if ((details['pinCode'] ?? '').isNotEmpty) {
+          _pinCodeController.text = details['pinCode']!;
+        }
+      });
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(
+          content: Text('Location fetched! You can edit the fields below before saving.'),
+          backgroundColor: AppColors.primary,
+        ),
+      );
+    } catch (e) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(
+            content: Text('Could not fetch live location. Please enter your address manually.'),
+            backgroundColor: Colors.redAccent,
+          ),
+        );
+      }
+    } finally {
+      if (mounted) {
+        setState(() => _isFetchingLocation = false);
       }
     }
   }
@@ -118,8 +165,8 @@ class _CompleteProfileScreenState extends State<CompleteProfileScreen> {
         mobile: mobile,
         addressLine: addrLine,
         landmark: landmark,
-        city: city.isNotEmpty ? city : 'Darbhanga',
-        pinCode: pinCode.isNotEmpty ? pinCode : '846004',
+        city: city,
+        pinCode: pinCode,
         isSelected: true,
       );
 
@@ -321,9 +368,43 @@ class _CompleteProfileScreenState extends State<CompleteProfileScreen> {
                       const SizedBox(height: 24),
 
                       // Section Title: Delivery Address
-                      const Text(
-                        "Delivery Address",
-                        style: TextStyle(fontSize: 16, fontWeight: FontWeight.bold, color: AppColors.primary),
+                      Wrap(
+                        alignment: WrapAlignment.spaceBetween,
+                        crossAxisAlignment: WrapCrossAlignment.center,
+                        spacing: 8,
+                        runSpacing: 6,
+                        children: [
+                          const Text(
+                            "Delivery Address",
+                            style: TextStyle(fontSize: 16, fontWeight: FontWeight.bold, color: AppColors.primary),
+                          ),
+                          TextButton.icon(
+                            onPressed: _isFetchingLocation ? null : _useCurrentLocation,
+                            icon: _isFetchingLocation
+                                ? const SizedBox(
+                                    width: 14,
+                                    height: 14,
+                                    child: CircularProgressIndicator(
+                                      strokeWidth: 2,
+                                      color: AppColors.primary,
+                                    ),
+                                  )
+                                : const Icon(Icons.my_location_rounded, size: 16),
+                            label: Text(
+                              _isFetchingLocation ? 'Fetching...' : 'Use Current Location',
+                              style: const TextStyle(
+                                fontSize: 12.5,
+                                fontWeight: FontWeight.w700,
+                              ),
+                            ),
+                            style: TextButton.styleFrom(
+                              foregroundColor: AppColors.primary,
+                              padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
+                              minimumSize: Size.zero,
+                              tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                            ),
+                          ),
+                        ],
                       ),
                       const Divider(height: 20),
 
@@ -366,7 +447,7 @@ class _CompleteProfileScreenState extends State<CompleteProfileScreen> {
                         maxLines: 2,
                         style: const TextStyle(fontSize: 14, fontWeight: FontWeight.w600, color: AppColors.textDark),
                         decoration: InputDecoration(
-                          hintText: "Enter complete address",
+                          hintText: "Enter your address",
                           hintStyle: const TextStyle(color: AppColors.textLight, fontWeight: FontWeight.normal),
                           prefixIcon: const Padding(
                             padding: EdgeInsets.only(bottom: 16),
@@ -423,6 +504,8 @@ class _CompleteProfileScreenState extends State<CompleteProfileScreen> {
                                   keyboardType: TextInputType.text,
                                   style: const TextStyle(fontSize: 14, fontWeight: FontWeight.w600, color: AppColors.textDark),
                                   decoration: InputDecoration(
+                                    hintText: "Enter your city",
+                                    hintStyle: const TextStyle(color: AppColors.textLight, fontWeight: FontWeight.normal),
                                     contentPadding: const EdgeInsets.symmetric(horizontal: 16, vertical: 12),
                                     border: OutlineInputBorder(borderRadius: BorderRadius.circular(10), borderSide: const BorderSide(color: AppColors.border)),
                                     focusedBorder: OutlineInputBorder(borderRadius: BorderRadius.circular(10), borderSide: const BorderSide(color: AppColors.primary, width: 1.5)),
@@ -450,8 +533,12 @@ class _CompleteProfileScreenState extends State<CompleteProfileScreen> {
                                 TextFormField(
                                   controller: _pinCodeController,
                                   keyboardType: TextInputType.number,
+                                  maxLength: 6,
                                   style: const TextStyle(fontSize: 14, fontWeight: FontWeight.w600, color: AppColors.textDark),
                                   decoration: InputDecoration(
+                                    hintText: "Enter pincode",
+                                    hintStyle: const TextStyle(color: AppColors.textLight, fontWeight: FontWeight.normal),
+                                    counterText: "",
                                     contentPadding: const EdgeInsets.symmetric(horizontal: 16, vertical: 12),
                                     border: OutlineInputBorder(borderRadius: BorderRadius.circular(10), borderSide: const BorderSide(color: AppColors.border)),
                                     focusedBorder: OutlineInputBorder(borderRadius: BorderRadius.circular(10), borderSide: const BorderSide(color: AppColors.primary, width: 1.5)),

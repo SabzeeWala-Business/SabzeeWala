@@ -260,5 +260,139 @@ CREATE TABLE IF NOT EXISTS public.notifications (
   created_at timestamptz DEFAULT now()
 );
 
+-- Extended campaign & FCM delivery-tracking columns (idempotent upgrade)
+ALTER TABLE IF EXISTS public.notifications
+  ADD COLUMN IF NOT EXISTS notification_type text DEFAULT 'standard',
+  ADD COLUMN IF NOT EXISTS target_audience text DEFAULT 'all',
+  ADD COLUMN IF NOT EXISTS image_url text,
+  ADD COLUMN IF NOT EXISTS action_url text,
+  ADD COLUMN IF NOT EXISTS screen text DEFAULT 'home',
+  ADD COLUMN IF NOT EXISTS intended_count integer DEFAULT 0,
+  ADD COLUMN IF NOT EXISTS accepted_count integer DEFAULT 0,
+  ADD COLUMN IF NOT EXISTS failed_count integer DEFAULT 0,
+  ADD COLUMN IF NOT EXISTS sent_by text,
+  ADD COLUMN IF NOT EXISTS campaign_meta jsonb DEFAULT '{}'::jsonb;
+
 CREATE POLICY IF NOT EXISTS "Allow anon all on notifications" ON public.notifications FOR ALL TO anon USING (true) WITH CHECK (true);
+
+-- ============================================================================
+-- Customer Product Reviews, Order Refunds & Item Returns
+-- ============================================================================
+
+-- 1. Product Reviews (linked to products, users, and optional order)
+CREATE TABLE IF NOT EXISTS public.reviews (
+  id text PRIMARY KEY DEFAULT ('REV_' || replace(gen_random_uuid()::text, '-', '')),
+  product_id text REFERENCES public.products(id) ON DELETE CASCADE,
+  product_name text,
+  user_id text REFERENCES public.users(id) ON DELETE SET NULL,
+  customer_name text,
+  order_id text REFERENCES public.orders(id) ON DELETE SET NULL,
+  rating integer NOT NULL CHECK (rating >= 1 AND rating <= 5),
+  title text,
+  comment text,
+  status text NOT NULL DEFAULT 'pending' CHECK (status IN ('pending', 'approved', 'rejected')),
+  moderation_note text,
+  moderated_by text,
+  moderated_at timestamptz,
+  created_at timestamptz DEFAULT now(),
+  updated_at timestamptz DEFAULT now()
+);
+
+-- 2. Refunds Ledger (linked to orders, users, and wallet_transactions)
+CREATE TABLE IF NOT EXISTS public.refunds (
+  id text PRIMARY KEY DEFAULT ('REF_' || replace(gen_random_uuid()::text, '-', '')),
+  order_id text NOT NULL REFERENCES public.orders(id) ON DELETE RESTRICT,
+  return_id text,
+  user_id text NOT NULL REFERENCES public.users(id) ON DELETE RESTRICT,
+  customer_name text,
+  customer_phone text,
+  original_order_amount numeric NOT NULL CHECK (original_order_amount >= 0),
+  refund_amount numeric NOT NULL CHECK (refund_amount > 0),
+  reason text NOT NULL,
+  status text NOT NULL DEFAULT 'pending' CHECK (status IN ('pending', 'approved', 'processing', 'completed', 'failed', 'rejected')),
+  mode text NOT NULL DEFAULT 'wallet' CHECK (mode IN ('wallet', 'manual', 'gateway', 'upi', 'bank')),
+  payment_method text,
+  transaction_reference text,
+  gateway_refund_id text,
+  refund_arn text,
+  gateway_status text,
+  wallet_transaction_id uuid REFERENCES public.wallet_transactions(id) ON DELETE SET NULL,
+  audit_trail jsonb DEFAULT '[]'::jsonb,
+  admin_notes text,
+  processed_by text,
+  completed_at timestamptz,
+  created_at timestamptz DEFAULT now(),
+  updated_at timestamptz DEFAULT now()
+);
+
+-- 3. Returns Management (item-level quantities, linked to orders, order_items, products, variants, refunds)
+CREATE TABLE IF NOT EXISTS public.returns (
+  id text PRIMARY KEY DEFAULT ('RET_' || replace(gen_random_uuid()::text, '-', '')),
+  order_id text NOT NULL REFERENCES public.orders(id) ON DELETE RESTRICT,
+  order_item_id text REFERENCES public.order_items(id) ON DELETE RESTRICT,
+  product_id text REFERENCES public.products(id) ON DELETE SET NULL,
+  variant_id text REFERENCES public.product_variants(id) ON DELETE SET NULL,
+  user_id text NOT NULL REFERENCES public.users(id) ON DELETE RESTRICT,
+  customer_name text,
+  customer_phone text,
+  product_name text,
+  product_image text,
+  unit_price numeric NOT NULL DEFAULT 0 CHECK (unit_price >= 0),
+  purchased_quantity integer NOT NULL DEFAULT 1 CHECK (purchased_quantity > 0),
+  returned_quantity integer NOT NULL CHECK (returned_quantity > 0),
+  refund_amount numeric NOT NULL DEFAULT 0 CHECK (refund_amount >= 0),
+  reason text NOT NULL,
+  status text NOT NULL DEFAULT 'requested' CHECK (status IN ('requested', 'approved', 'pickup_scheduled', 'picked_up', 'completed', 'restocked', 'rejected')),
+  restocked boolean NOT NULL DEFAULT false,
+  refund_id text REFERENCES public.refunds(id) ON DELETE SET NULL,
+  admin_notes text,
+  processed_by text,
+  completed_at timestamptz,
+  created_at timestamptz DEFAULT now(),
+  updated_at timestamptz DEFAULT now()
+);
+
+CREATE INDEX IF NOT EXISTS idx_reviews_product_id ON public.reviews (product_id);
+CREATE INDEX IF NOT EXISTS idx_reviews_user_id ON public.reviews (user_id);
+CREATE INDEX IF NOT EXISTS idx_reviews_status ON public.reviews (status);
+CREATE INDEX IF NOT EXISTS idx_refunds_order_id ON public.refunds (order_id);
+CREATE INDEX IF NOT EXISTS idx_refunds_user_id ON public.refunds (user_id);
+CREATE INDEX IF NOT EXISTS idx_refunds_status ON public.refunds (status);
+CREATE INDEX IF NOT EXISTS idx_returns_order_id ON public.returns (order_id);
+CREATE INDEX IF NOT EXISTS idx_returns_order_item_id ON public.returns (order_item_id);
+CREATE INDEX IF NOT EXISTS idx_returns_user_id ON public.returns (user_id);
+CREATE INDEX IF NOT EXISTS idx_returns_status ON public.returns (status);
+
+ALTER TABLE public.reviews ENABLE ROW LEVEL SECURITY;
+DROP POLICY IF EXISTS "Allow anon all on reviews" ON public.reviews;
+CREATE POLICY "Allow anon all on reviews" ON public.reviews FOR ALL TO anon USING (true) WITH CHECK (true);
+
+ALTER TABLE public.refunds ENABLE ROW LEVEL SECURITY;
+DROP POLICY IF EXISTS "Allow anon all on refunds" ON public.refunds;
+CREATE POLICY "Allow anon all on refunds" ON public.refunds FOR ALL TO anon USING (true) WITH CHECK (true);
+
+ALTER TABLE public.returns ENABLE ROW LEVEL SECURITY;
+DROP POLICY IF EXISTS "Allow anon all on returns" ON public.returns;
+CREATE POLICY "Allow anon all on returns" ON public.returns FOR ALL TO anon USING (true) WITH CHECK (true);
+
+-- Cancellation Window & Gateway Refund Reconciliation Extensions (Idempotent)
+ALTER TABLE IF EXISTS public.orders
+  ADD COLUMN IF NOT EXISTS cancelled_at timestamptz,
+  ADD COLUMN IF NOT EXISTS cancellation_reason text;
+
+ALTER TABLE IF EXISTS public.refunds
+  ADD COLUMN IF NOT EXISTS gateway_refund_id text,
+  ADD COLUMN IF NOT EXISTS refund_arn text,
+  ADD COLUMN IF NOT EXISTS gateway_status text,
+  ADD COLUMN IF NOT EXISTS audit_trail jsonb DEFAULT '[]'::jsonb;
+
+DO $$
+BEGIN
+  ALTER TABLE IF EXISTS public.refunds DROP CONSTRAINT IF EXISTS refunds_status_check;
+  ALTER TABLE IF EXISTS public.refunds
+    ADD CONSTRAINT refunds_status_check
+    CHECK (status IN ('pending', 'approved', 'processing', 'completed', 'failed', 'rejected'));
+EXCEPTION
+  WHEN OTHERS THEN NULL;
+END $$;
 

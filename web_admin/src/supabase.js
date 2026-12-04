@@ -35,3 +35,32 @@ export function buildOtpSession({ phone, name, token, role = 'admin' }) {
     },
   };
 }
+
+/**
+ * Resolve current Admin Authorization token (backend OTP JWT or Supabase Auth JWT)
+ * for authenticated calls to Express backend notification & admin APIs.
+ */
+export async function getAdminAccessToken() {
+  const otpSession = getOtpSession();
+  if (otpSession?.access_token && !String(otpSession.access_token).startsWith('otp_')) {
+    return otpSession.access_token;
+  }
+  try {
+    const { data } = await supabase.auth.getSession();
+    if (data?.session?.access_token) {
+      return data.session.access_token;
+    }
+  } catch {
+    // Ignore storage read errors
+  }
+  return null;
+}
+
+export async function getAdminAuthHeaders(extraHeaders = {}) {
+  const token = await getAdminAccessToken();
+  return {
+    'Content-Type': 'application/json',
+    ...(token ? { Authorization: `Bearer ${token}` } : {}),
+    ...extraHeaders,
+  };
+}

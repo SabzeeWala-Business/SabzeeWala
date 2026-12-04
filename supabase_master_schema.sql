@@ -430,6 +430,79 @@ create table if not exists support_tickets (
   resolved_at timestamptz
 );
 
+-- 29. Product Reviews
+create table if not exists reviews (
+  id text primary key default ('REV_' || replace(gen_random_uuid()::text, '-', '')),
+  product_id text references products(id) on delete cascade,
+  product_name text,
+  user_id text references users(id) on delete set null,
+  customer_name text,
+  order_id text references orders(id) on delete set null,
+  rating integer not null check (rating >= 1 and rating <= 5),
+  title text,
+  comment text,
+  status text not null default 'pending' check (status in ('pending', 'approved', 'rejected')),
+  moderation_note text,
+  moderated_by text,
+  moderated_at timestamptz,
+  created_at timestamptz default now(),
+  updated_at timestamptz default now()
+);
+
+-- 30. Refunds Ledger
+create table if not exists refunds (
+  id text primary key default ('REF_' || replace(gen_random_uuid()::text, '-', '')),
+  order_id text not null references orders(id) on delete restrict,
+  return_id text,
+  user_id text not null references users(id) on delete restrict,
+  customer_name text,
+  customer_phone text,
+  original_order_amount numeric not null check (original_order_amount >= 0),
+  refund_amount numeric not null check (refund_amount > 0),
+  reason text not null,
+  status text not null default 'pending' check (status in ('pending', 'approved', 'processing', 'completed', 'failed', 'rejected')),
+  mode text not null default 'wallet' check (mode in ('wallet', 'manual', 'gateway', 'upi', 'bank')),
+  payment_method text,
+  transaction_reference text,
+  gateway_refund_id text,
+  refund_arn text,
+  gateway_status text,
+  wallet_transaction_id uuid references wallet_transactions(id) on delete set null,
+  audit_trail jsonb default '[]'::jsonb,
+  admin_notes text,
+  processed_by text,
+  completed_at timestamptz,
+  created_at timestamptz default now(),
+  updated_at timestamptz default now()
+);
+
+-- 31. Returns Management
+create table if not exists returns (
+  id text primary key default ('RET_' || replace(gen_random_uuid()::text, '-', '')),
+  order_id text not null references orders(id) on delete restrict,
+  order_item_id text references order_items(id) on delete restrict,
+  product_id text references products(id) on delete set null,
+  variant_id text references product_variants(id) on delete set null,
+  user_id text not null references users(id) on delete restrict,
+  customer_name text,
+  customer_phone text,
+  product_name text,
+  product_image text,
+  unit_price numeric not null default 0 check (unit_price >= 0),
+  purchased_quantity integer not null default 1 check (purchased_quantity > 0),
+  returned_quantity integer not null check (returned_quantity > 0),
+  refund_amount numeric not null default 0 check (refund_amount >= 0),
+  reason text not null,
+  status text not null default 'requested' check (status in ('requested', 'approved', 'pickup_scheduled', 'picked_up', 'completed', 'restocked', 'rejected')),
+  restocked boolean not null default false,
+  refund_id text references refunds(id) on delete set null,
+  admin_notes text,
+  processed_by text,
+  completed_at timestamptz,
+  created_at timestamptz default now(),
+  updated_at timestamptz default now()
+);
+
 -- ============================================================================
 -- 8. INDEXES FOR PERFORMANCE
 -- ============================================================================

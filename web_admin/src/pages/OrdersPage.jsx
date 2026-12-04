@@ -1,6 +1,6 @@
 import React, { useEffect, useMemo, useState } from 'react';
 import { createPortal } from 'react-dom';
-import { supabase } from '../supabase';
+import { supabase, getAdminAuthHeaders } from '../supabase';
 import { money, orderTotal, statusPill } from '../utils/admin';
 import { deductStockForDeliveredOrder } from '../utils/stock';
 import { NOTIFICATION_API_URL } from '../config';
@@ -130,36 +130,87 @@ export default function OrdersPage() {
     }
 
     let refundMsg = '';
-    // 1. Check for ONLINE/WALLET cancellation refunds
+    // 1. Check for ONLINE/WALLET cancellation refunds (synced across wallet_transactions & refunds table)
     if (newStatus === 'cancelled' && prev !== 'cancelled') {
       const pm = String(order.payment_method || '').toUpperCase();
       const totalAmount = parseFloat(order.total || orderTotal(order)) || 0;
       const customerId = order.user_id;
 
-      if (pm !== 'COD' && customerId) {
+      if (pm !== 'COD' && customerId && totalAmount > 0) {
         try {
-          const { data: userData } = await supabase
-            .from('users')
-            .select('wallet_balance')
-            .eq('id', customerId)
-            .maybeSingle();
+          const [{ data: existingRefundTx }, { data: existingRefRows }] = await Promise.all([
+            supabase
+              .from('wallet_transactions')
+              .select('id')
+              .eq('type', 'refund')
+              .or(`order_id.eq.${order.id},description.ilike.%${order.id}%`)
+              .limit(1),
+            supabase
+              .from('refunds')
+              .select('id, status')
+              .eq('order_id', order.id)
+              .neq('status', 'rejected')
+              .limit(1),
+          ]);
 
-          const currentBalance = parseFloat(userData?.wallet_balance || 0);
-          const nextBalance = currentBalance + totalAmount;
+          if (
+            (!existingRefundTx || existingRefundTx.length === 0) &&
+            (!existingRefRows || existingRefRows.length === 0)
+          ) {
+            const { data: userData } = await supabase
+              .from('users')
+              .select('wallet_balance')
+              .eq('id', customerId)
+              .maybeSingle();
 
-          await supabase.from('users').update({ wallet_balance: nextBalance }).eq('id', customerId);
+            const currentBalance = parseFloat(userData?.wallet_balance || 0);
+            const nextBalance = currentBalance + totalAmount;
 
-          await supabase.from('wallet_transactions').insert({
-            user_id: customerId,
-            amount: totalAmount,
-            type: 'refund',
-            description: `Refund for Cancelled Order #${order.id}`,
-            status: 'completed',
-          });
-          
-          refundMsg = ` ₹${totalAmount} refunded to customer's wallet.`;
+            await supabase.from('users').update({ wallet_balance: nextBalance }).eq('id', customerId);
+
+            const { data: insertedTx } = await supabase
+              .from('wallet_transactions')
+              .insert({
+                user_id: customerId,
+                order_id: order.id,
+                amount: totalAmount,
+                type: 'refund',
+                description: `Refund for Cancelled Order #${order.id}`,
+                status: 'completed',
+              })
+              .select()
+              .maybeSingle();
+
+            try {
+              await supabase.from('refunds').insert({
+                id: `REF_${Date.now()}_${Math.floor(Math.random() * 1000)}`,
+                order_id: order.id,
+                user_id: customerId,
+                customer_name: order.customer_name || 'Customer',
+                customer_phone: order.customer_phone || customerId,
+                original_order_amount: totalAmount,
+                refund_amount: totalAmount,
+                reason: 'Cancelled by Admin from Orders Management',
+                status: 'completed',
+                mode: 'wallet',
+                payment_method: order.payment_method || 'ONLINE',
+                transaction_reference: insertedTx?.id || order.id,
+                wallet_transaction_id: insertedTx?.id || null,
+                completed_at: new Date().toISOString(),
+              });
+            } catch (_) {}
+
+            await supabase
+              .from('orders')
+              .update({ payment_status: 'refunded' })
+              .eq('id', order.id);
+
+            refundMsg = ` ₹${totalAmount} refunded and synchronized.`;
+          } else {
+            refundMsg = ' Refund already recorded for this order.';
+          }
         } catch (rErr) {
-          console.error("Order cancellation refund failed:", rErr);
+          console.error('Order cancellation refund failed:', rErr);
         }
       }
     }
@@ -199,9 +250,10 @@ export default function OrdersPage() {
 
     // Trigger automated push notification to customer via FCM backend
     try {
+      const headers = await getAdminAuthHeaders();
       fetch(`${NOTIFICATION_API_URL}/api/notifications/order-status`, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers,
         body: JSON.stringify({
           orderId: id,
           userId: order.user_id,

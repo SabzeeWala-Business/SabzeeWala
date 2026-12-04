@@ -74,7 +74,7 @@ class _InvoiceBottomSheetContentState extends State<_InvoiceBottomSheetContent> 
     if (widget.appState.userCurrentLocation.isNotEmpty) {
       return widget.appState.userCurrentLocation;
     }
-    return 'Darbhanga, Bihar - 846004';
+    return 'Address not provided';
   }
 
   bool _isPaid() {

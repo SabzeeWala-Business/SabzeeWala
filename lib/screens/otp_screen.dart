@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:convert';
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:provider/provider.dart';
 import 'package:sendotp_flutter_sdk/sendotp_flutter_sdk.dart';
 import 'package:shared_preferences/shared_preferences.dart';
@@ -8,6 +9,7 @@ import '../constants/colors.dart';
 import '../providers/app_state.dart';
 import '../services/supabase_service.dart';
 import '../services/device_service.dart';
+import '../services/auth_assist_service.dart';
 import '../constants/app_env.dart';
 
 class OtpScreen extends StatefulWidget {
@@ -40,17 +42,47 @@ class _OtpScreenState extends State<OtpScreen> {
     }
     _startTimer();
     _pinController.addListener(() {
-      setState(() {
-        _otp = _pinController.text;
-      });
+      final raw = _pinController.text;
+      if (raw != _otp) {
+        setState(() {
+          _otp = raw;
+        });
+      }
       if (_otp.length == 4 && !_isVerifying) {
         _submitOtp();
       }
     });
-    // Auto-focus to enable Android SMS OTP autofill
+    // Start native SMS User Consent autofill listener & request initial keyboard focus
+    AuthAssistService.startSmsOtpListener(_applyAutofilledOtp);
     WidgetsBinding.instance.addPostFrameCallback((_) {
-      _pinFocusNode.requestFocus();
+      if (mounted) {
+        _reopenKeyboard();
+      }
     });
+  }
+
+  void _reopenKeyboard() {
+    if (!mounted) return;
+    FocusScope.of(context).requestFocus(_pinFocusNode);
+    _pinController.selection = TextSelection.collapsed(
+      offset: _pinController.text.length,
+    );
+    SystemChannels.textInput.invokeMethod('TextInput.show');
+  }
+
+  void _applyAutofilledOtp(String rawCode) {
+    if (!mounted || _isVerifying) return;
+    // Never overwrite digits the user already started entering manually
+    if (_pinController.text.isNotEmpty) return;
+
+    final digits = rawCode.replaceAll(RegExp(r'\D'), '');
+    if (digits.length < 4) return;
+    final code = digits.substring(0, 4);
+
+    _pinController.value = TextEditingValue(
+      text: code,
+      selection: TextSelection.collapsed(offset: code.length),
+    );
   }
 
   @override
@@ -80,6 +112,7 @@ class _OtpScreenState extends State<OtpScreen> {
 
   @override
   void dispose() {
+    AuthAssistService.stopSmsOtpListener();
     _timer.cancel();
     _pinController.dispose();
     _pinFocusNode.dispose();
@@ -264,11 +297,12 @@ class _OtpScreenState extends State<OtpScreen> {
             Stack(
               clipBehavior: Clip.none,
               children: [
-                AspectRatio(
-                  aspectRatio: 1.35,
+                SizedBox(
+                  height: (MediaQuery.of(context).size.height * 0.27).clamp(150.0, 240.0),
+                  width: double.infinity,
                   child: Image.asset(
                     'assets/images/login_veggies_header.png',
-                    fit: BoxFit.fitWidth,
+                    fit: BoxFit.cover,
                     alignment: Alignment.bottomCenter,
                   ),
                 ),
@@ -327,7 +361,7 @@ class _OtpScreenState extends State<OtpScreen> {
             Expanded(
               child: SingleChildScrollView(
                 physics: const ClampingScrollPhysics(),
-                padding: const EdgeInsets.symmetric(horizontal: 24.0),
+                padding: const EdgeInsets.fromLTRB(24.0, 0, 24.0, 24.0),
                 child: Column(
                   crossAxisAlignment: CrossAxisAlignment.center,
                   children: [
@@ -389,53 +423,95 @@ class _OtpScreenState extends State<OtpScreen> {
                     ),
                     const SizedBox(height: 24),
 
-                    // Underline OTP Fields (4 boxes)
-                    GestureDetector(
-                      onTap: () {
-                        _pinFocusNode.requestFocus();
-                      },
-                      child: Row(
-                        mainAxisAlignment: MainAxisAlignment.center,
-                        children: List.generate(4, (index) {
-                          String char = "";
-                          bool isActive = _otp.length == index;
-                          if (_otp.length > index) {
-                            char = _otp[index];
-                          }
-                          
-                          return Container(
-                            width: 52,
-                            height: 52,
-                            margin: const EdgeInsets.symmetric(horizontal: 8),
-                            decoration: BoxDecoration(
-                              color: Colors.white,
-                              borderRadius: BorderRadius.circular(10),
-                              border: Border.all(
-                                color: isActive
-                                    ? const Color(0xFF2E7D32)
-                                    : Colors.grey.shade200,
-                                width: isActive ? 2 : 1.2,
+                    // OTP Fields (4 boxes with real interactive overlay TextField for reliable keyboard reopening & OS autofill)
+                    AutofillGroup(
+                      child: SizedBox(
+                        height: 56,
+                        child: Stack(
+                          alignment: Alignment.center,
+                          children: [
+                            Row(
+                              mainAxisAlignment: MainAxisAlignment.center,
+                              children: List.generate(4, (index) {
+                                String char = "";
+                                bool isActive = _otp.length == index ||
+                                    (_otp.length == 4 && index == 3);
+                                if (_otp.length > index) {
+                                  char = _otp[index];
+                                }
+
+                                return Container(
+                                  width: 54,
+                                  height: 54,
+                                  margin: const EdgeInsets.symmetric(horizontal: 7),
+                                  decoration: BoxDecoration(
+                                    color: Colors.white,
+                                    borderRadius: BorderRadius.circular(12),
+                                    border: Border.all(
+                                      color: isActive && _pinFocusNode.hasFocus
+                                          ? const Color(0xFF2E7D32)
+                                          : char.isNotEmpty
+                                              ? const Color(0xFF81C784)
+                                              : Colors.grey.shade300,
+                                      width: (isActive && _pinFocusNode.hasFocus)
+                                          ? 2
+                                          : 1.3,
+                                    ),
+                                  ),
+                                  alignment: Alignment.center,
+                                  child: Text(
+                                    char.isNotEmpty
+                                        ? char
+                                        : (isActive && _pinFocusNode.hasFocus)
+                                            ? '|'
+                                            : '-',
+                                    style: TextStyle(
+                                      fontSize: 20,
+                                      fontWeight: FontWeight.bold,
+                                      color: char.isNotEmpty
+                                          ? AppColors.textDark
+                                          : (isActive && _pinFocusNode.hasFocus)
+                                              ? const Color(0xFF2E7D32)
+                                              : Colors.grey.shade300,
+                                    ),
+                                  ),
+                                );
+                              }),
+                            ),
+                            Positioned.fill(
+                              child: Opacity(
+                                opacity: 0.0,
+                                child: TextField(
+                                  controller: _pinController,
+                                  focusNode: _pinFocusNode,
+                                  keyboardType: TextInputType.number,
+                                  textInputAction: TextInputAction.done,
+                                  autofillHints: const [AutofillHints.oneTimeCode],
+                                  enableSuggestions: false,
+                                  autocorrect: false,
+                                  showCursor: false,
+                                  enableInteractiveSelection: false,
+                                  maxLength: 4,
+                                  inputFormatters: [
+                                    FilteringTextInputFormatter.digitsOnly,
+                                    LengthLimitingTextInputFormatter(4),
+                                  ],
+                                  onTap: _reopenKeyboard,
+                                  onSubmitted: (_) {
+                                    if (_otp.length == 4 && !_isVerifying) {
+                                      _submitOtp();
+                                    }
+                                  },
+                                  decoration: const InputDecoration(
+                                    counterText: '',
+                                    border: InputBorder.none,
+                                    contentPadding: EdgeInsets.zero,
+                                  ),
+                                ),
                               ),
                             ),
-                            alignment: Alignment.center,
-                            child: Text(
-                              char.isNotEmpty
-                                  ? char
-                                  : isActive
-                                      ? '|'
-                                      : '-',
-                              style: TextStyle(
-                                fontSize: 18,
-                                fontWeight: FontWeight.bold,
-                                color: isActive
-                                    ? const Color(0xFF2E7D32)
-                                    : char.isNotEmpty
-                                        ? AppColors.textDark
-                                        : Colors.grey.shade300,
-                              ),
-                            ),
-                          );
-                        }),
+                          ],
+                        ),
                       ),
                     ),
                     const SizedBox(height: 20),
@@ -502,6 +578,7 @@ class _OtpScreenState extends State<OtpScreen> {
 
                                     String newReqId = _verificationId;
                                     bool resendSuccess = false;
+                                    AuthAssistService.startSmsOtpListener(_applyAutofilledOtp);
 
                                     if (_phone.isNotEmpty && _verificationId != 'mock_verification_id') {
                                       try {
@@ -683,23 +760,6 @@ class _OtpScreenState extends State<OtpScreen> {
                       ],
                     ),
                   ],
-                ),
-              ),
-            ),
-
-            // Hidden text field to capture native keyboard inputs
-            SizedBox(
-              width: 0,
-              height: 0,
-              child: TextField(
-                controller: _pinController,
-                focusNode: _pinFocusNode,
-                keyboardType: TextInputType.number,
-                maxLength: 4,
-                autofillHints: const [AutofillHints.oneTimeCode],
-                decoration: const InputDecoration(
-                  counterText: "",
-                  border: InputBorder.none,
                 ),
               ),
             ),

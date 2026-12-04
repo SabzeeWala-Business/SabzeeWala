@@ -11,6 +11,7 @@ import '../widgets/product_image.dart';
 import '../widgets/quantity_selector_sheet.dart';
 import '../services/supabase_service.dart';
 import '../utils/smooth_route.dart';
+import '../utils/delivery_slots.dart';
 
 class CartScreen extends StatefulWidget {
   final bool showBackButton;
@@ -953,7 +954,15 @@ class _CartScreenState extends State<CartScreen>
 
   Widget _buildDeliveryTimeCard(
       BuildContext context, int itemCount, AppState appState) {
-    final bool isScheduled = appState.selectedDeliverySlot != null;
+    final String? slot = appState.selectedDeliverySlot;
+    if (slot != null && !DeliverySlotHelper.isSlotStringValid(slot)) {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted && appState.selectedDeliverySlot == slot) {
+          appState.selectDeliverySlot(null);
+        }
+      });
+    }
+    final bool isScheduled = slot != null && DeliverySlotHelper.isSlotStringValid(slot);
 
     return Container(
       padding: const EdgeInsets.all(16),
@@ -1057,311 +1066,321 @@ class _CartScreenState extends State<CartScreen>
   void _showScheduleBottomSheet(BuildContext context, AppState appState) {
     showModalBottomSheet(
       context: context,
+      isScrollControlled: true,
       backgroundColor: Colors.white,
       shape: const RoundedRectangleBorder(
         borderRadius: BorderRadius.vertical(top: Radius.circular(22)),
       ),
       builder: (context) {
-        final now = DateTime.now();
-        final dates = List.generate(3, (i) {
-          final date = now.add(Duration(days: i));
-          final weekday = i == 0
-              ? 'Today'
-              : (i == 1 ? 'Tomorrow' : _getWeekdayName(date.weekday));
-          final dateStr = "${date.day} ${_getMonthName(date.month)}";
-          return {
-            'label': '$weekday, $dateStr',
-            'dayLabel': weekday,
-            'dateVal': dateStr
-          };
-        });
-
-        final List<String> slots = [
-          '8:00 AM - 11:00 AM',
-          '11:00 AM - 2:00 PM',
-          '2:00 PM - 5:00 PM',
-          '5:00 PM - 8:00 PM',
-          '8:00 PM - 10:00 PM',
-        ];
+        final DateTime initialNow = DateTime.now().toLocal();
+        final List<DeliveryDateOption> dates =
+            DeliverySlotHelper.buildDateOptions(now: initialNow);
 
         int selectedDateIndex = 0;
         int selectedSlotIndex = 0;
 
+        // If today has no remaining slots (e.g. late evening), default to Tomorrow cleanly
+        final List<String> todayInitialSlots = DeliverySlotHelper.getSlotsForDate(
+          dates[0].date,
+          now: initialNow,
+        );
+        if (todayInitialSlots.isEmpty && dates.length > 1) {
+          selectedDateIndex = 1;
+        }
+
         if (appState.selectedDeliverySlot != null) {
           final parts = appState.selectedDeliverySlot!.split(', ');
-          if (parts.length >= 2) {
+          if (parts.length >= 3) {
             final dateLabel = '${parts[0]}, ${parts[1]}';
             final slotLabel = parts.sublist(2).join(', ');
-            final dIdx = dates.indexWhere((d) => d['label'] == dateLabel);
-            if (dIdx != -1) selectedDateIndex = dIdx;
-            final sIdx = slots.indexOf(slotLabel);
-            if (sIdx != -1) selectedSlotIndex = sIdx;
+            final dIdx = dates.indexWhere((d) => d.label == dateLabel);
+            if (dIdx != -1) {
+              selectedDateIndex = dIdx;
+              final matchingSlots = DeliverySlotHelper.getSlotsForDate(
+                dates[dIdx].date,
+                now: initialNow,
+              );
+              final sIdx = matchingSlots.indexOf(slotLabel);
+              if (sIdx != -1) {
+                selectedSlotIndex = sIdx;
+              }
+            }
           }
         }
 
         return StatefulBuilder(
           builder: (context, setModalState) {
-            return Padding(
-              padding: const EdgeInsets.fromLTRB(16, 16, 16, 24),
-              child: Column(
-                mainAxisSize: MainAxisSize.min,
-                crossAxisAlignment: CrossAxisAlignment.stretch,
-                children: [
-                  Row(
-                    mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                    children: [
-                      const Text(
-                        'Select Delivery Slot',
-                        style: TextStyle(
-                          fontSize: 16,
-                          fontWeight: FontWeight.w800,
-                          color: AppColors.textDark,
+            final DateTime currentNow = DateTime.now().toLocal();
+            final List<String> slots = DeliverySlotHelper.getSlotsForDate(
+              dates[selectedDateIndex].date,
+              now: currentNow,
+            );
+            if (slots.isNotEmpty && selectedSlotIndex >= slots.length) {
+              selectedSlotIndex = 0;
+            }
+
+            return SafeArea(
+              top: false,
+              child: Padding(
+                padding: const EdgeInsets.fromLTRB(16, 16, 16, 20),
+                child: Column(
+                  mainAxisSize: MainAxisSize.min,
+                  crossAxisAlignment: CrossAxisAlignment.stretch,
+                  children: [
+                    Row(
+                      mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                      children: [
+                        const Text(
+                          'Select Delivery Slot',
+                          style: TextStyle(
+                            fontSize: 16,
+                            fontWeight: FontWeight.w800,
+                            color: AppColors.textDark,
+                          ),
                         ),
-                      ),
-                      IconButton(
-                        icon: const Icon(Icons.close, color: Colors.grey),
-                        onPressed: () => Navigator.pop(context),
-                      ),
-                    ],
-                  ),
-                  const SizedBox(height: 12),
-                  const Text(
-                    'Select Date',
-                    style: TextStyle(
-                      fontWeight: FontWeight.w700,
-                      fontSize: 12,
-                      color: AppColors.textLight,
+                        IconButton(
+                          icon: const Icon(Icons.close, color: Colors.grey),
+                          onPressed: () => Navigator.pop(context),
+                        ),
+                      ],
                     ),
-                  ),
-                  const SizedBox(height: 8),
-                  Row(
-                    children: List.generate(dates.length, (idx) {
-                      final isSelected = selectedDateIndex == idx;
-                      return Expanded(
-                        child: GestureDetector(
-                          onTap: () {
-                            setModalState(() {
-                              selectedDateIndex = idx;
-                            });
-                          },
-                          child: Container(
-                            margin: const EdgeInsets.symmetric(horizontal: 4),
-                            padding: const EdgeInsets.symmetric(vertical: 10),
-                            decoration: BoxDecoration(
-                              color:
-                                  isSelected ? AppColors.primary : Colors.white,
-                              borderRadius: BorderRadius.circular(12),
-                              border: Border.all(
+                    const SizedBox(height: 12),
+                    const Text(
+                      'Select Date',
+                      style: TextStyle(
+                        fontWeight: FontWeight.w700,
+                        fontSize: 12,
+                        color: AppColors.textLight,
+                      ),
+                    ),
+                    const SizedBox(height: 8),
+                    Row(
+                      children: List.generate(dates.length, (idx) {
+                        final isSelected = selectedDateIndex == idx;
+                        return Expanded(
+                          child: GestureDetector(
+                            onTap: () {
+                              setModalState(() {
+                                selectedDateIndex = idx;
+                                selectedSlotIndex = 0;
+                              });
+                            },
+                            child: Container(
+                              margin: const EdgeInsets.symmetric(horizontal: 4),
+                              padding: const EdgeInsets.symmetric(vertical: 10),
+                              decoration: BoxDecoration(
                                 color: isSelected
                                     ? AppColors.primary
-                                    : Colors.grey.shade300,
+                                    : Colors.white,
+                                borderRadius: BorderRadius.circular(12),
+                                border: Border.all(
+                                  color: isSelected
+                                      ? AppColors.primary
+                                      : Colors.grey.shade300,
+                                ),
+                              ),
+                              child: Column(
+                                children: [
+                                  Text(
+                                    dates[idx].dayLabel,
+                                    style: TextStyle(
+                                      fontWeight: FontWeight.w800,
+                                      fontSize: 12,
+                                      color: isSelected
+                                          ? Colors.white
+                                          : AppColors.textDark,
+                                    ),
+                                  ),
+                                  const SizedBox(height: 2),
+                                  Text(
+                                    dates[idx].dateVal,
+                                    style: TextStyle(
+                                      fontSize: 10.5,
+                                      color: isSelected
+                                          ? Colors.white70
+                                          : Colors.grey.shade600,
+                                    ),
+                                  ),
+                                ],
                               ),
                             ),
-                            child: Column(
-                              children: [
-                                Text(
-                                  dates[idx]['dayLabel'] as String,
-                                  style: TextStyle(
-                                    fontWeight: FontWeight.w800,
-                                    fontSize: 12,
-                                    color: isSelected
-                                        ? Colors.white
-                                        : AppColors.textDark,
-                                  ),
-                                ),
-                                const SizedBox(height: 2),
-                                Text(
-                                  dates[idx]['dateVal'] as String,
-                                  style: TextStyle(
-                                    fontSize: 10.5,
-                                    color: isSelected
-                                        ? Colors.white70
-                                        : Colors.grey.shade600,
-                                  ),
-                                ),
-                              ],
-                            ),
                           ),
-                        ),
-                      );
-                    }),
-                  ),
-                  const SizedBox(height: 16),
-                  const Text(
-                    'Select Time Slot',
-                    style: TextStyle(
-                      fontWeight: FontWeight.w700,
-                      fontSize: 12,
-                      color: AppColors.textLight,
+                        );
+                      }),
                     ),
-                  ),
-                  const SizedBox(height: 8),
-                  Wrap(
-                    spacing: 8,
-                    runSpacing: 8,
-                    children: List.generate(slots.length, (idx) {
-                      final isSelected = selectedSlotIndex == idx;
-                      return GestureDetector(
-                        onTap: () {
-                          setModalState(() {
-                            selectedSlotIndex = idx;
-                          });
-                        },
-                        child: Container(
-                          padding: const EdgeInsets.symmetric(
-                            horizontal: 12,
-                            vertical: 8,
-                          ),
-                          decoration: BoxDecoration(
-                            color: isSelected
-                                ? AppColors.primaryLight
-                                : Colors.white,
-                            borderRadius: BorderRadius.circular(10),
-                            border: Border.all(
-                              color: isSelected
-                                  ? AppColors.primary
-                                  : Colors.grey.shade300,
-                            ),
-                          ),
-                          child: Text(
-                            slots[idx],
-                            style: TextStyle(
-                              fontSize: 12,
-                              fontWeight: isSelected
-                                  ? FontWeight.w700
-                                  : FontWeight.w500,
-                              color: isSelected
-                                  ? AppColors.primary
-                                  : Colors.black87,
-                            ),
-                          ),
+                    const SizedBox(height: 16),
+                    const Text(
+                      'Select Time Slot',
+                      style: TextStyle(
+                        fontWeight: FontWeight.w700,
+                        fontSize: 12,
+                        color: AppColors.textLight,
+                      ),
+                    ),
+                    const SizedBox(height: 8),
+                    if (slots.isEmpty)
+                      Container(
+                        padding: const EdgeInsets.all(14),
+                        decoration: BoxDecoration(
+                          color: Colors.orange.shade50,
+                          borderRadius: BorderRadius.circular(12),
+                          border: Border.all(color: Colors.orange.shade200),
                         ),
-                      );
-                    }),
-                  ),
-                  const SizedBox(height: 20),
-                  Row(
-                    children: [
-                      if (appState.selectedDeliverySlot != null) ...[
-                        Expanded(
-                          child: OutlinedButton(
-                            onPressed: () {
-                              appState.selectDeliverySlot(null);
-                              Navigator.pop(context);
-                              ScaffoldMessenger.of(context).showSnackBar(
-                                const SnackBar(
-                                  content: Text(
-                                      'Switched to Instant 14-min Delivery'),
+                        child: Row(
+                          children: [
+                            Icon(
+                              Icons.schedule_rounded,
+                              size: 18,
+                              color: Colors.orange.shade700,
+                            ),
+                            const SizedBox(width: 10),
+                            const Expanded(
+                              child: Text(
+                                'No upcoming delivery slots remaining for today. Please choose Tomorrow or another date.',
+                                style: TextStyle(
+                                  fontSize: 12,
+                                  fontWeight: FontWeight.w600,
+                                  color: AppColors.textDark,
+                                  height: 1.35,
                                 ),
-                              );
+                              ),
+                            ),
+                          ],
+                        ),
+                      )
+                    else
+                      Wrap(
+                        spacing: 8,
+                        runSpacing: 8,
+                        children: List.generate(slots.length, (idx) {
+                          final isSelected = selectedSlotIndex == idx;
+                          return GestureDetector(
+                            onTap: () {
+                              setModalState(() {
+                                selectedSlotIndex = idx;
+                              });
                             },
-                            style: OutlinedButton.styleFrom(
-                              side: const BorderSide(color: Colors.red),
+                            child: Container(
+                              padding: const EdgeInsets.symmetric(
+                                horizontal: 12,
+                                vertical: 8,
+                              ),
+                              decoration: BoxDecoration(
+                                color: isSelected
+                                    ? AppColors.primaryLight
+                                    : Colors.white,
+                                borderRadius: BorderRadius.circular(10),
+                                border: Border.all(
+                                  color: isSelected
+                                      ? AppColors.primary
+                                      : Colors.grey.shade300,
+                                ),
+                              ),
+                              child: Text(
+                                slots[idx],
+                                style: TextStyle(
+                                  fontSize: 12,
+                                  fontWeight: isSelected
+                                      ? FontWeight.w700
+                                      : FontWeight.w500,
+                                  color: isSelected
+                                      ? AppColors.primary
+                                      : Colors.black87,
+                                ),
+                              ),
+                            ),
+                          );
+                        }),
+                      ),
+                    const SizedBox(height: 20),
+                    Row(
+                      children: [
+                        if (appState.selectedDeliverySlot != null) ...[
+                          Expanded(
+                            child: OutlinedButton(
+                              onPressed: () {
+                                appState.selectDeliverySlot(null);
+                                Navigator.pop(context);
+                                ScaffoldMessenger.of(context).showSnackBar(
+                                  const SnackBar(
+                                    content: Text(
+                                        'Switched to Instant 14-min Delivery'),
+                                  ),
+                                );
+                              },
+                              style: OutlinedButton.styleFrom(
+                                side: const BorderSide(color: Colors.red),
+                                shape: RoundedRectangleBorder(
+                                  borderRadius: BorderRadius.circular(12),
+                                ),
+                                padding:
+                                    const EdgeInsets.symmetric(vertical: 12),
+                              ),
+                              child: const Text(
+                                'Reset to Instant',
+                                style: TextStyle(
+                                  color: Colors.red,
+                                  fontWeight: FontWeight.bold,
+                                  fontSize: 13,
+                                ),
+                              ),
+                            ),
+                          ),
+                          const SizedBox(width: 12),
+                        ],
+                        Expanded(
+                          child: ElevatedButton(
+                            onPressed: slots.isEmpty
+                                ? null
+                                : () {
+                                    final DateTime confirmNow =
+                                        DateTime.now().toLocal();
+                                    final List<String> freshSlots =
+                                        DeliverySlotHelper.getSlotsForDate(
+                                      dates[selectedDateIndex].date,
+                                      now: confirmNow,
+                                    );
+                                    if (freshSlots.isEmpty ||
+                                        selectedSlotIndex >=
+                                            freshSlots.length) {
+                                      setModalState(() {
+                                        selectedSlotIndex = 0;
+                                      });
+                                      return;
+                                    }
+                                    final String chosen =
+                                        '${dates[selectedDateIndex].label}, ${freshSlots[selectedSlotIndex]}';
+                                    appState.selectDeliverySlot(chosen);
+                                    Navigator.pop(context);
+                                  },
+                            style: ElevatedButton.styleFrom(
+                              backgroundColor: AppColors.primary,
+                              foregroundColor: Colors.white,
+                              disabledBackgroundColor: Colors.grey.shade300,
                               shape: RoundedRectangleBorder(
                                 borderRadius: BorderRadius.circular(12),
                               ),
                               padding: const EdgeInsets.symmetric(vertical: 12),
                             ),
                             child: const Text(
-                              'Reset to Instant',
+                              'Confirm Slot',
                               style: TextStyle(
-                                color: Colors.red,
-                                fontWeight: FontWeight.bold,
-                                fontSize: 13,
+                                fontWeight: FontWeight.w800,
+                                fontSize: 13.5,
                               ),
                             ),
                           ),
                         ),
-                        const SizedBox(width: 12),
                       ],
-                      Expanded(
-                        child: ElevatedButton(
-                          onPressed: () {
-                            final String dateLabel =
-                                dates[selectedDateIndex]['label'] as String;
-                            final String slotLabel = slots[selectedSlotIndex];
-                            appState
-                                .selectDeliverySlot('$dateLabel, $slotLabel');
-                            Navigator.pop(context);
-                          },
-                          style: ElevatedButton.styleFrom(
-                            backgroundColor: AppColors.primary,
-                            foregroundColor: Colors.white,
-                            shape: RoundedRectangleBorder(
-                              borderRadius: BorderRadius.circular(12),
-                            ),
-                            padding: const EdgeInsets.symmetric(vertical: 12),
-                          ),
-                          child: const Text(
-                            'Confirm Slot',
-                            style: TextStyle(
-                              fontWeight: FontWeight.w800,
-                              fontSize: 13.5,
-                            ),
-                          ),
-                        ),
-                      ),
-                    ],
-                  ),
-                ],
+                    ),
+                  ],
+                ),
               ),
             );
           },
         );
       },
     );
-  }
-
-  String _getWeekdayName(int w) {
-    switch (w) {
-      case 1:
-        return 'Mon';
-      case 2:
-        return 'Tue';
-      case 3:
-        return 'Wed';
-      case 4:
-        return 'Thu';
-      case 5:
-        return 'Fri';
-      case 6:
-        return 'Sat';
-      case 7:
-        return 'Sun';
-      default:
-        return '';
-    }
-  }
-
-  String _getMonthName(int m) {
-    switch (m) {
-      case 1:
-        return 'Jan';
-      case 2:
-        return 'Feb';
-      case 3:
-        return 'Mar';
-      case 4:
-        return 'Apr';
-      case 5:
-        return 'May';
-      case 6:
-        return 'Jun';
-      case 7:
-        return 'Jul';
-      case 8:
-        return 'Aug';
-      case 9:
-        return 'Sep';
-      case 10:
-        return 'Oct';
-      case 11:
-        return 'Nov';
-      case 12:
-        return 'Dec';
-      default:
-        return '';
-    }
   }
 
   Widget _buildCartItemsCard(

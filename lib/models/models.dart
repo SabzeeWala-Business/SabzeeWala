@@ -251,17 +251,22 @@ class Address {
 }
 
 class Order {
+  static const Duration cancellationWindow = Duration(minutes: 10);
+
   final String id;
   final DateTime date;
-  final String status; // 'Ongoing', 'Delivered', 'Cancelled'
+  final String status; // 'placed', 'accepted', 'packing', 'out_for_delivery', 'delivered', 'cancelled'
   final List<CartItem> items;
   final double totalAmount;
   final String deliveryTime;
-  final String paymentMethod; // 'ONLINE' or 'COD'
-  final String paymentStatus; // 'paid' or 'pending'
+  final String paymentMethod; // 'UPI', 'CARD', 'WALLET', or 'COD'
+  final String paymentStatus; // 'paid', 'pending', 'failed', 'refunded', 'partially_refunded'
   final String customerName;
   final String customerPhone;
   final String deliveryAddress;
+  final String refundStatus; // '', 'REFUND_PENDING', 'REFUND_PROCESSING', 'REFUND_SUCCESS', 'REFUND_FAILED', 'NONE'
+  final String refundReference;
+  final double refundAmount;
 
   Order({
     required this.id,
@@ -275,7 +280,53 @@ class Order {
     this.customerName = '',
     this.customerPhone = '',
     this.deliveryAddress = '',
+    this.refundStatus = '',
+    this.refundReference = '',
+    this.refundAmount = 0.0,
   });
+
+  /// Authoritative 10-minute countdown computed strictly from order creation timestamp.
+  static Duration remainingCancellationWindow(DateTime createdAt, {DateTime? now}) {
+    final DateTime referenceNow = (now ?? DateTime.now()).toLocal();
+    final DateTime deadline = createdAt.toLocal().add(cancellationWindow);
+    final Duration diff = deadline.difference(referenceNow);
+    return diff.isNegative ? Duration.zero : diff;
+  }
+
+  bool isWithinCancellationWindow({DateTime? now}) {
+    final s = status.toLowerCase();
+    if (s == 'delivered' || s == 'cancelled' || s == 'canceled' || s == 'rejected' || s == 'returned') {
+      return false;
+    }
+    return remainingCancellationWindow(date, now: now) > Duration.zero;
+  }
+
+  Order copyWith({
+    String? status,
+    String? deliveryTime,
+    String? paymentMethod,
+    String? paymentStatus,
+    String? refundStatus,
+    String? refundReference,
+    double? refundAmount,
+  }) {
+    return Order(
+      id: id,
+      date: date,
+      status: status ?? this.status,
+      items: items,
+      totalAmount: totalAmount,
+      deliveryTime: deliveryTime ?? this.deliveryTime,
+      paymentMethod: paymentMethod ?? this.paymentMethod,
+      paymentStatus: paymentStatus ?? this.paymentStatus,
+      customerName: customerName,
+      customerPhone: customerPhone,
+      deliveryAddress: deliveryAddress,
+      refundStatus: refundStatus ?? this.refundStatus,
+      refundReference: refundReference ?? this.refundReference,
+      refundAmount: refundAmount ?? this.refundAmount,
+    );
+  }
 }
 
 class Outlet {

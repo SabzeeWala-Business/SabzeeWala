@@ -22,6 +22,8 @@ class _OrderTrackingScreenState extends State<OrderTrackingScreen> with SingleTi
   late Animation<Offset> _scooterAnimation;
   int _minsRemaining = 12;
   Timer? _countdownTimer;
+  Timer? _cancelWindowTimer;
+  bool _isRefreshingRefund = false;
   String _liveColony = "Sabzee Hub Colony";
   double _distanceKm = 1.6;
 
@@ -93,22 +95,258 @@ class _OrderTrackingScreenState extends State<OrderTrackingScreen> with SingleTi
         });
       }
     });
+
+    // Live 1-second ticker for 10-minute cancellation countdown (always derived from actual order creation timestamp)
+    _cancelWindowTimer = Timer.periodic(const Duration(seconds: 1), (_) {
+      if (mounted) setState(() {});
+    });
+
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted) return;
+      final ord = widget.order;
+      if (ord != null &&
+          ord.status.toLowerCase() == 'cancelled' &&
+          (ord.refundStatus == 'REFUND_PENDING' || ord.refundStatus == 'REFUND_PROCESSING' ||
+              (ord.refundStatus.isEmpty && ord.paymentMethod.toUpperCase() != 'COD'))) {
+        _refreshRefund(ord.id);
+      }
+    });
   }
 
   @override
   void dispose() {
     _trackerController.dispose();
     _countdownTimer?.cancel();
+    _cancelWindowTimer?.cancel();
     super.dispose();
+  }
+
+  String _formatDurationMmSs(Duration d) {
+    final int totalSecs = d.inSeconds.clamp(0, 600);
+    final String mins = (totalSecs ~/ 60).toString().padLeft(2, '0');
+    final String secs = (totalSecs % 60).toString().padLeft(2, '0');
+    return '$mins:$secs';
+  }
+
+  Future<void> _refreshRefund(String orderId) async {
+    if (_isRefreshingRefund) return;
+    setState(() => _isRefreshingRefund = true);
+    try {
+      await Provider.of<AppState>(context, listen: false).refreshOrderRefundStatus(orderId);
+    } catch (e) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text(e.toString().replaceFirst('Exception: ', ''))),
+        );
+      }
+    } finally {
+      if (mounted) setState(() => _isRefreshingRefund = false);
+    }
+  }
+
+  Future<void> _confirmAndCancelOrder(Order order, AppState appState) async {
+    if (appState.isCancellingOrder(order.id)) return;
+    final String pmUpper = order.paymentMethod.toUpperCase();
+    final bool isOnlinePaid = pmUpper != 'COD' && order.paymentStatus.toLowerCase() == 'paid';
+    final bool isOnlinePending = pmUpper != 'COD' && order.paymentStatus.toLowerCase() == 'pending';
+
+    final String? pickedReason = await showDialog<String>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(16)),
+        title: const Row(
+          children: [
+            Icon(Icons.cancel_schedule_send_rounded, color: Colors.redAccent),
+            SizedBox(width: 8),
+            Expanded(
+              child: Text(
+                'Cancel This Order?',
+                style: TextStyle(fontWeight: FontWeight.bold, fontSize: 17),
+              ),
+            ),
+          ],
+        ),
+        content: Text(
+          isOnlinePaid
+              ? 'Order #${order.id} (₹${order.totalAmount.toStringAsFixed(0)} paid via $pmUpper) will be cancelled and your full refund will be automatically initiated back to your original $pmUpper payment source.'
+              : isOnlinePending
+                  ? 'Order #${order.id} will be cancelled and payment gateway status will be reconciled. If money was debited, it will be automatically refunded to your original $pmUpper source.'
+                  : 'Order #${order.id} will be cancelled cleanly.',
+          style: const TextStyle(fontSize: 13.5, height: 1.45, color: AppColors.textDark),
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(ctx),
+            child: const Text('Keep Order'),
+          ),
+          ElevatedButton(
+            style: ElevatedButton.styleFrom(
+              backgroundColor: Colors.red.shade600,
+              foregroundColor: Colors.white,
+            ),
+            onPressed: () => Navigator.pop(ctx, 'Customer cancelled within 10-minute window'),
+            child: const Text('Confirm Cancellation'),
+          ),
+        ],
+      ),
+    );
+
+    if (pickedReason == null || !mounted) return;
+
+    try {
+      final res = await appState.cancelOrderWithinWindow(
+        orderId: order.id,
+        reason: pickedReason,
+      );
+      if (!mounted) return;
+      final String refStatus = (res['refundStatus'] ?? '').toString();
+      final String msg = refStatus == 'REFUND_SUCCESS'
+          ? 'Order cancelled. Refund confirmed to your original payment source!'
+          : refStatus == 'REFUND_PROCESSING'
+              ? 'Order cancelled. Original-source refund is now processing.'
+              : refStatus == 'REFUND_PENDING'
+                  ? 'Order cancelled. Reconciling payment status with gateway.'
+                  : 'Order #${order.id} cancelled successfully.';
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text(msg), backgroundColor: AppColors.primary),
+      );
+    } catch (e) {
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          content: Text(e.toString().replaceFirst('Exception: ', '')),
+          backgroundColor: Colors.red.shade700,
+        ),
+      );
+    }
+  }
+
+  Widget _buildRefundDetailsCard(Order order) {
+    final String effectiveStatus = order.refundStatus.isNotEmpty
+        ? order.refundStatus
+        : (order.paymentStatus.toLowerCase() == 'refunded'
+            ? 'REFUND_SUCCESS'
+            : (order.paymentMethod.toUpperCase() == 'COD' &&
+                    order.paymentStatus.toLowerCase() != 'paid')
+                ? 'NONE'
+                : order.paymentStatus.toLowerCase() == 'paid'
+                    ? 'REFUND_PENDING'
+                    : 'NONE');
+
+    Color accent = Colors.orange.shade800;
+    Color bg = Colors.orange.shade50;
+    IconData icon = Icons.hourglass_top_rounded;
+    String headline = 'Refund Pending Verification';
+    String description =
+        'Checking transaction status with the payment gateway before finalizing refund.';
+
+    if (effectiveStatus == 'REFUND_SUCCESS') {
+      accent = Colors.green.shade800;
+      bg = Colors.green.shade50;
+      icon = Icons.check_circle_rounded;
+      headline = 'Refund Successful (REFUND_SUCCESS)';
+      description =
+          'Confirmed by gateway. Refund credited back to your original ${order.paymentMethod} payment source.';
+    } else if (effectiveStatus == 'REFUND_PROCESSING') {
+      accent = Colors.blue.shade800;
+      bg = Colors.blue.shade50;
+      icon = Icons.sync_rounded;
+      headline = 'Refund Processing (REFUND_PROCESSING)';
+      description =
+          'Refund has been initiated to your original ${order.paymentMethod} source. Banks usually settle within 1–5 business days.';
+    } else if (effectiveStatus == 'REFUND_FAILED') {
+      accent = Colors.red.shade800;
+      bg = Colors.red.shade50;
+      icon = Icons.error_outline_rounded;
+      headline = 'Refund Failed (REFUND_FAILED)';
+      description =
+          'The refund request could not be completed by the gateway yet. Tap Refresh or contact support.';
+    } else if (effectiveStatus == 'NONE') {
+      accent = Colors.grey.shade700;
+      bg = Colors.grey.shade100;
+      icon = Icons.info_outline_rounded;
+      headline = 'No Refund Needed';
+      description =
+          'No online payment was captured for this cancelled order.';
+    }
+
+    final double displayAmount = order.refundAmount > 0 ? order.refundAmount : order.totalAmount;
+
+    return Container(
+      margin: const EdgeInsets.only(top: 16),
+      padding: const EdgeInsets.all(16),
+      decoration: BoxDecoration(
+        color: bg,
+        borderRadius: BorderRadius.circular(14),
+        border: Border.all(color: accent.withValues(alpha: 0.35)),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          Row(
+            children: [
+              Icon(icon, color: accent, size: 22),
+              const SizedBox(width: 8),
+              Expanded(
+                child: Text(
+                  headline,
+                  style: TextStyle(fontWeight: FontWeight.w800, fontSize: 13.5, color: accent),
+                ),
+              ),
+            ],
+          ),
+          const SizedBox(height: 6),
+          Text(description, style: const TextStyle(fontSize: 12, color: AppColors.textDark, height: 1.4)),
+          const Divider(height: 18),
+          Text(
+            'Order ID: #${order.id}\nPayment Method: ${order.paymentMethod}${effectiveStatus != 'NONE' ? '\nRefund Amount: ₹${displayAmount.toStringAsFixed(0)}' : ''}${order.refundReference.isNotEmpty ? '\nReference ID: ${order.refundReference}' : ''}',
+            style: const TextStyle(fontSize: 12, fontWeight: FontWeight.w600, height: 1.5, color: AppColors.textDark),
+          ),
+          if (effectiveStatus == 'REFUND_PENDING' ||
+              effectiveStatus == 'REFUND_PROCESSING' ||
+              effectiveStatus == 'REFUND_FAILED') ...[
+            const SizedBox(height: 12),
+            OutlinedButton.icon(
+              onPressed: _isRefreshingRefund ? null : () => _refreshRefund(order.id),
+              icon: _isRefreshingRefund
+                  ? const SizedBox(
+                      width: 14,
+                      height: 14,
+                      child: CircularProgressIndicator(strokeWidth: 2),
+                    )
+                  : Icon(Icons.refresh_rounded, size: 16, color: accent),
+              style: OutlinedButton.styleFrom(
+                side: BorderSide(color: accent.withValues(alpha: 0.6)),
+                foregroundColor: accent,
+              ),
+              label: Text(_isRefreshingRefund ? 'Checking Gateway...' : 'Refresh Refund Status'),
+            ),
+          ],
+        ],
+      ),
+    );
   }
 
   @override
   Widget build(BuildContext context) {
     final appState = Provider.of<AppState>(context);
-    final latestOrder = widget.order ?? (appState.orders.isNotEmpty ? appState.orders.first : null);
+    Order? latestOrder = widget.order;
+    if (widget.order != null) {
+      for (final o in appState.orders) {
+        if (o.id == widget.order!.id) {
+          latestOrder = o;
+          break;
+        }
+      }
+    } else if (appState.orders.isNotEmpty) {
+      latestOrder = appState.orders.first;
+    }
     final orderId = latestOrder?.id ?? "SW9828471";
     final String statusLower = latestOrder?.status.toLowerCase() ?? 'placed';
     final bool isOngoing = latestOrder == null || (statusLower != 'delivered' && statusLower != 'cancelled');
+    final Duration cancelRemaining =
+        latestOrder != null ? Order.remainingCancellationWindow(latestOrder.date) : Duration.zero;
+    final bool canCancelNow = latestOrder != null && latestOrder.isWithinCancellationWindow();
 
     return Scaffold(
       backgroundColor: Colors.white,
@@ -403,22 +641,26 @@ class _OrderTrackingScreenState extends State<OrderTrackingScreen> with SingleTi
                             child: Text(
                               statusLower == 'delivered'
                                   ? "Your items were delivered on time."
-                                  : "Refund has been initiated if paid online.",
+                                  : "Original-source refund details are tracked live below.",
                               style: const TextStyle(fontSize: 12, color: AppColors.textLight),
                             ),
                           ),
+                          if (statusLower == 'cancelled') _buildRefundDetailsCard(latestOrder),
                           const SizedBox(height: 24),
                           const Text(
                             "Items in this order:",
                             style: TextStyle(fontSize: 14, fontWeight: FontWeight.bold, color: AppColors.textDark),
                           ),
                           const SizedBox(height: 10),
-                          ListView.builder(
-                            shrinkWrap: true,
-                            physics: const NeverScrollableScrollPhysics(),
-                            itemCount: latestOrder.items.length,
-                            itemBuilder: (context, idx) {
-                              final item = latestOrder.items[idx];
+                          Builder(
+                            builder: (context) {
+                              final currentOrder = latestOrder!;
+                              return ListView.builder(
+                                shrinkWrap: true,
+                                physics: const NeverScrollableScrollPhysics(),
+                                itemCount: currentOrder.items.length,
+                                itemBuilder: (context, idx) {
+                                  final item = currentOrder.items[idx];
                               return Card(
                                 elevation: 0,
                                 margin: const EdgeInsets.only(bottom: 8),
@@ -453,6 +695,8 @@ class _OrderTrackingScreenState extends State<OrderTrackingScreen> with SingleTi
                                     ],
                                   ),
                                 ),
+                                  );
+                                },
                               );
                             },
                           ),
@@ -559,10 +803,85 @@ class _OrderTrackingScreenState extends State<OrderTrackingScreen> with SingleTi
                   const SizedBox(height: 16),
                 ],
 
+                // 10-Minute Order Cancellation Window + Countdown
+                if (isOngoing && latestOrder != null) ...[
+                  if (canCancelNow)
+                    Container(
+                      margin: const EdgeInsets.only(bottom: 12),
+                      padding: const EdgeInsets.all(12),
+                      decoration: BoxDecoration(
+                        color: const Color(0xFFFFF8E1),
+                        borderRadius: BorderRadius.circular(12),
+                        border: Border.all(color: Colors.amber.shade300),
+                      ),
+                      child: Row(
+                        children: [
+                          Icon(Icons.timer_outlined, color: Colors.amber.shade900, size: 22),
+                          const SizedBox(width: 10),
+                          Expanded(
+                            child: Column(
+                              crossAxisAlignment: CrossAxisAlignment.start,
+                              children: [
+                                Text(
+                                  'Cancel within ${_formatDurationMmSs(cancelRemaining)}',
+                                  style: TextStyle(
+                                    fontWeight: FontWeight.w800,
+                                    fontSize: 13,
+                                    color: Colors.amber.shade900,
+                                  ),
+                                ),
+                                const SizedBox(height: 2),
+                                const Text(
+                                  'Paid orders refund automatically to original payment source.',
+                                  style: TextStyle(fontSize: 11, color: AppColors.textDark),
+                                ),
+                              ],
+                            ),
+                          ),
+                          const SizedBox(width: 8),
+                          ElevatedButton(
+                            onPressed: appState.isCancellingOrder(latestOrder.id)
+                                ? null
+                                : () => _confirmAndCancelOrder(latestOrder!, appState),
+                            style: ElevatedButton.styleFrom(
+                              backgroundColor: Colors.red.shade600,
+                              foregroundColor: Colors.white,
+                              padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+                              minimumSize: Size.zero,
+                              tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                            ),
+                            child: appState.isCancellingOrder(latestOrder.id)
+                                ? const SizedBox(
+                                    width: 14,
+                                    height: 14,
+                                    child: CircularProgressIndicator(
+                                      strokeWidth: 2,
+                                      valueColor: AlwaysStoppedAnimation<Color>(Colors.white),
+                                    ),
+                                  )
+                                : const Text(
+                                    'Cancel Order',
+                                    style: TextStyle(fontSize: 12, fontWeight: FontWeight.bold),
+                                  ),
+                          ),
+                        ],
+                      ),
+                    )
+                  else
+                    Padding(
+                      padding: const EdgeInsets.only(bottom: 10),
+                      child: Text(
+                        '10-minute customer cancellation window has expired.',
+                        textAlign: TextAlign.center,
+                        style: TextStyle(fontSize: 11.5, color: Colors.grey.shade600),
+                      ),
+                    ),
+                ],
+
                 // Tax Invoice & Back to Home Action Buttons
                 if (latestOrder != null) ...[
                   OutlinedButton.icon(
-                    onPressed: () => _showInvoiceSheet(context, latestOrder, appState),
+                    onPressed: () => _showInvoiceSheet(context, latestOrder!, appState),
                     icon: const Icon(Icons.receipt_long_rounded, color: AppColors.primary, size: 18),
                     label: const Text(
                       "View Official Tax Invoice",

@@ -19,14 +19,40 @@ class ProductImage extends StatelessWidget {
   /// Helper retained for backward compatibility with callers
   static String getLocalAssetOrUrl(String originalUrl) => originalUrl.trim();
 
+  /// Canonical memory cache width tier so thumbnails across Home, Category,
+  /// Cart, Checkout, and Order screens hit the exact same ImageCache entry.
+  static int resolveMemCacheWidth(double? width) {
+    if (width != null && width.isFinite && width > 180) {
+      return 720;
+    }
+    return 360;
+  }
+
+  /// Safely warms the shared memory + disk image cache for a URL without throwing on offline errors.
+  static void precacheUrl(String rawUrl, {double? width}) {
+    final trimmed = rawUrl.trim();
+    if (!trimmed.startsWith('http')) return;
+    try {
+      final ImageProvider provider = ResizeImage(
+        CachedNetworkImageProvider(trimmed, cacheKey: trimmed),
+        width: resolveMemCacheWidth(width),
+      );
+      final stream = provider.resolve(ImageConfiguration.empty);
+      late final ImageStreamListener listener;
+      listener = ImageStreamListener(
+        (_, _) => stream.removeListener(listener),
+        onError: (_, _) => stream.removeListener(listener),
+      );
+      stream.addListener(listener);
+    } catch (_) {}
+  }
+
   @override
   Widget build(BuildContext context) {
-    final double iconSize = width != null ? width! * 0.45 : 32;
-    
-    // Target display cache resolutions (helps save memory)
-    final int? cacheW = width != null ? (width! * 2.5).round() : null;
-    final int? cacheH = height != null ? (height! * 2.5).round() : null;
+    final double iconSize =
+        (width != null && width!.isFinite) ? (width! * 0.45).clamp(16.0, 48.0) : 32.0;
 
+    final int cacheW = resolveMemCacheWidth(width);
     final String trimmedUrl = imageUrl.trim();
 
     // 1. Empty or null image URL -> Display sleek eco fallback icon
@@ -56,7 +82,6 @@ class ProductImage extends StatelessWidget {
         height: height,
         fit: fit,
         cacheWidth: cacheW,
-        cacheHeight: cacheH,
         errorBuilder: (context, error, stackTrace) => Container(
           width: width,
           height: height,
@@ -75,16 +100,18 @@ class ProductImage extends StatelessWidget {
       );
     }
 
-    // 3. Network URL (from Supabase Storage Bucket SabzeeWala)
+    // 3. Network URL (shared disk + decoded memory cache keyed by exact URL)
     return CachedNetworkImage(
       imageUrl: trimmedUrl,
+      cacheKey: trimmedUrl,
       width: width,
       height: height,
       fit: fit,
       memCacheWidth: cacheW,
-      memCacheHeight: cacheH,
-      fadeInDuration: const Duration(milliseconds: 50),
-      fadeOutDuration: const Duration(milliseconds: 50),
+      fadeInDuration: Duration.zero,
+      fadeOutDuration: Duration.zero,
+      placeholderFadeInDuration: Duration.zero,
+      useOldImageOnUrlChange: true,
       placeholder: (context, url) => Container(
         width: width,
         height: height,

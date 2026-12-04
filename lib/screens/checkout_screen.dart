@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'package:flutter/material.dart';
 import '../utils/smooth_route.dart';
 import 'package:provider/provider.dart';
@@ -19,7 +20,7 @@ class CheckoutScreen extends StatefulWidget {
 }
 
 class _CheckoutScreenState extends State<CheckoutScreen> {
-  String _selectedPaymentMethod = "cod";
+  String _selectedPaymentMethod = "upi";
   final TextEditingController _instructionsController = TextEditingController();
   bool _isPlacingOrder = false;
 
@@ -1516,326 +1517,53 @@ class _CheckoutScreenState extends State<CheckoutScreen> {
   }
 
   void _showPaymentGateway(BuildContext context, AppState appState, double total) {
-    bool processing = false;
-    String statusText = "Initializing secure connection...";
+    final String phone = appState.userMobile ?? '9999999999';
+    final String name = appState.userName.isNotEmpty ? appState.userName : 'Sabzee Customer';
+    final String instructions = _instructionsController.text.trim();
 
     showModalBottomSheet(
       context: context,
       isScrollControlled: true,
+      isDismissible: false,
+      enableDrag: false,
       backgroundColor: Colors.transparent,
-      builder: (BuildContext context) {
-        return StatefulBuilder(
-          builder: (BuildContext context, StateSetter setModalState) {
-            void launchCashfreePayment([String? upiAppPackage]) async {
-              if (processing) return;
-              setModalState(() {
-                processing = true;
-                statusText = upiAppPackage != null
-                    ? "Opening UPI App..."
-                    : "Connecting to Cashfree...";
-              });
-
-              final phone = appState.userMobile ?? '9999999999';
-              final name = appState.userName.isNotEmpty ? appState.userName : 'Sabzee Customer';
-              final orderId =
-                  'SW${(DateTime.now().millisecondsSinceEpoch % 10000000000).toString().padLeft(10, '0')}';
-
-              try {
-                final sessionData = await CashfreeService().createOrderSession(
-                  orderId: orderId,
-                  orderAmount: total,
-                  customerPhone: phone,
-                  customerName: name,
-                );
-
-                final paymentSessionId = sessionData['paymentSessionId'] as String;
-                final envStr = sessionData['environment'] as String? ?? 'SANDBOX';
-                final environment = envStr == 'PRODUCTION'
-                    ? CFEnvironment.PRODUCTION
-                    : CFEnvironment.SANDBOX;
-
-                setModalState(() {
-                  statusText = _selectedPaymentMethod == 'upi'
-                      ? "Launching UPI Payment..."
-                      : "Opening Cashfree Secure Checkout...";
-                });
-
-                await CashfreeService().startCheckout(
-                  orderId: orderId,
-                  paymentSessionId: paymentSessionId,
-                  environment: environment,
-                  paymentMethod: _selectedPaymentMethod,
-                  upiAppPackage: upiAppPackage,
-                  onSuccess: (verifiedOrderId) {
-                    debugPrint("[Cashfree Success] Verified Order ID: $verifiedOrderId");
-                    if (!mounted) return;
-                    setModalState(() {
-                      statusText = "Payment Verified! Placing Order...";
-                    });
-                    appState.placeOrder(
-                      _selectedPaymentMethod,
-                      instructions: _instructionsController.text.trim(),
-                      customAmount: total,
-                      customOrderId: orderId,
-                    );
-                    Navigator.of(context, rootNavigator: true).pop();
-                    Navigator.pushReplacement(
-                      context,
-                      smoothRoute(const OrderConfirmationScreen()),
-                    );
-                  },
-                  onFailure: (message, failedOrderId) {
-                    debugPrint("[Cashfree Failure]: $message");
-                    if (!mounted) return;
-                    
-                    // Dismiss the payment bottom sheet modal
-                    try {
-                      Navigator.of(context, rootNavigator: true).pop();
-                    } catch (_) {}
-
-                    // Show dialog informing user order was not booked and cart is safe
-                    showDialog(
-                      context: context,
-                      builder: (ctx) => AlertDialog(
-                        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(16)),
-                        title: const Row(
-                          children: [
-                            Icon(Icons.info_outline, color: Colors.orange, size: 26),
-                            SizedBox(width: 8),
-                            Text("Order Not Booked", style: TextStyle(fontWeight: FontWeight.bold, fontSize: 18)),
-                          ],
-                        ),
-                        content: Column(
-                          mainAxisSize: MainAxisSize.min,
-                          crossAxisAlignment: CrossAxisAlignment.start,
-                          children: [
-                            const Text(
-                              "Your payment was cancelled or not completed. Your order was not placed.\n\nDon't worry, all items are still safely saved in your cart!",
-                              style: TextStyle(fontSize: 14, height: 1.4, color: AppColors.textDark),
-                            ),
-                            if (message.isNotEmpty &&
-                                !message.toLowerCase().contains('cancel') &&
-                                !message.toLowerCase().contains('back')) ...[
-                              const SizedBox(height: 12),
-                              Container(
-                                padding: const EdgeInsets.all(10),
-                                decoration: BoxDecoration(
-                                  color: Colors.red.shade50,
-                                  borderRadius: BorderRadius.circular(8),
-                                  border: Border.all(color: Colors.red.shade200),
-                                ),
-                                child: Text(
-                                  message,
-                                  style: TextStyle(fontSize: 11.5, color: Colors.red.shade900, height: 1.3),
-                                ),
-                              ),
-                            ],
-                          ],
-                        ),
-                        actions: [
-                          ElevatedButton(
-                            style: ElevatedButton.styleFrom(
-                              backgroundColor: AppColors.primary,
-                              foregroundColor: Colors.white,
-                              shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(8)),
-                            ),
-                            onPressed: () => Navigator.pop(ctx),
-                            child: const Text("Review Cart & Try Again", style: TextStyle(fontWeight: FontWeight.bold)),
-                          ),
-                        ],
-                      ),
-                    );
-                  },
-                );
-              } catch (e) {
-                debugPrint("[Cashfree Session Error]: $e");
-                if (mounted && context.mounted) {
-                  try {
-                    Navigator.of(context, rootNavigator: true).pop();
-                  } catch (_) {}
-                  ScaffoldMessenger.of(context).showSnackBar(
-                    SnackBar(
-                      content: Text("Payment gateway error: $e"),
-                      backgroundColor: Colors.red.shade700,
-                      duration: const Duration(seconds: 4),
-                    ),
-                  );
-                }
-              }
-
-            }
-
-            return PopScope(
-              canPop: false,
-              onPopInvokedWithResult: (didPop, result) async {
-                if (didPop) return;
-                await _showCancelPaymentDialog(context);
-              },
-              child: Container(
-                height: MediaQuery.of(context).size.height * 0.70,
-                decoration: const BoxDecoration(
-                  color: Colors.white,
-                  borderRadius: BorderRadius.only(
-                    topLeft: Radius.circular(24),
-                    topRight: Radius.circular(24),
-                  ),
-                ),
-                child: processing
-                    ? Column(
-                        mainAxisAlignment: MainAxisAlignment.center,
-                        children: [
-                          const CircularProgressIndicator(
-                            color: AppColors.primary,
-                            strokeWidth: 5,
-                          ),
-                          const SizedBox(height: 24),
-                          Text(
-                            statusText,
-                            textAlign: TextAlign.center,
-                            style: const TextStyle(
-                              fontSize: 16,
-                              fontWeight: FontWeight.bold,
-                              color: AppColors.textDark,
-                            ),
-                          ),
-                          const SizedBox(height: 8),
-                          const Text(
-                            "Please do not close the app or press back button",
-                            style: TextStyle(
-                              fontSize: 12,
-                              color: AppColors.textLight,
-                            ),
-                          ),
-                          const SizedBox(height: 28),
-                          OutlinedButton.icon(
-                            onPressed: () => _showCancelPaymentDialog(context),
-                            icon: const Icon(Icons.close_rounded, size: 16, color: Colors.redAccent),
-                            style: OutlinedButton.styleFrom(
-                              foregroundColor: Colors.redAccent,
-                              side: BorderSide(color: Colors.red.shade200, width: 1.2),
-                              shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(10)),
-                              padding: const EdgeInsets.symmetric(horizontal: 18, vertical: 10),
-                            ),
-                            label: const Text(
-                              "Cancel & Discard Payment",
-                              style: TextStyle(fontWeight: FontWeight.bold, fontSize: 13),
-                            ),
-                          ),
-                        ],
-                      )
-                    : Column(
-                        crossAxisAlignment: CrossAxisAlignment.stretch,
-                        children: [
-                          Padding(
-                            padding: const EdgeInsets.symmetric(horizontal: 20, vertical: 16),
-                            child: Row(
-                              mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                              children: [
-                                Column(
-                                  crossAxisAlignment: CrossAxisAlignment.start,
-                                  children: [
-                                    const Text(
-                                      "SECURE GATEWAY",
-                                      style: TextStyle(
-                                        fontSize: 10,
-                                        fontWeight: FontWeight.bold,
-                                        letterSpacing: 1.5,
-                                        color: AppColors.primary,
-                                      ),
-                                    ),
-                                    const SizedBox(height: 4),
-                                    Row(
-                                      children: [
-                                        const Icon(Icons.lock, size: 14, color: Colors.grey),
-                                        const SizedBox(width: 4),
-                                        Text(
-                                          "CASHFREE PAYMENTS",
-                                          style: TextStyle(
-                                            fontSize: 14,
-                                            fontWeight: FontWeight.w900,
-                                            color: Colors.grey.shade800,
-                                          ),
-                                        ),
-                                      ],
-                                    ),
-                                  ],
-                                ),
-                                InkWell(
-                                  onTap: () => _showCancelPaymentDialog(context),
-                                  borderRadius: BorderRadius.circular(20),
-                                  child: Container(
-                                    padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 7),
-                                    decoration: BoxDecoration(
-                                      color: Colors.red.shade50,
-                                      borderRadius: BorderRadius.circular(20),
-                                      border: Border.all(color: Colors.red.shade200, width: 1.2),
-                                    ),
-                                    child: Row(
-                                      mainAxisSize: MainAxisSize.min,
-                                      children: [
-                                        Icon(Icons.close_rounded, size: 16, color: Colors.red.shade700),
-                                        const SizedBox(width: 4),
-                                        Text(
-                                          "Cancel",
-                                          style: TextStyle(
-                                            fontSize: 13,
-                                            fontWeight: FontWeight.bold,
-                                            color: Colors.red.shade700,
-                                          ),
-                                        ),
-                                      ],
-                                    ),
-                                  ),
-                                ),
-                              ],
-                            ),
-                          ),
-                          const Divider(height: 1, thickness: 1),
-                          Container(
-                            color: Colors.grey.shade50,
-                            padding: const EdgeInsets.symmetric(vertical: 16, horizontal: 24),
-                            child: Row(
-                              mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                              children: [
-                                const Text(
-                                  "Order Total",
-                                  style: TextStyle(
-                                    fontSize: 14,
-                                    fontWeight: FontWeight.bold,
-                                    color: AppColors.textDark,
-                                  ),
-                                ),
-                                Text(
-                                  "₹${total.toStringAsFixed(0)}",
-                                  style: const TextStyle(
-                                    fontSize: 20,
-                                    fontWeight: FontWeight.w900,
-                                    color: AppColors.primary,
-                                  ),
-                                ),
-                              ],
-                            ),
-                          ),
-                          const Divider(height: 1, thickness: 1),
-                          Expanded(
-                            child: SingleChildScrollView(
-                              padding: const EdgeInsets.all(24),
-                              child: _selectedPaymentMethod == 'upi'
-                                  ? _buildUPIGatewayContent(launchCashfreePayment, total)
-                                  : _buildCardGatewayContent(() => launchCashfreePayment(), total),
-                            ),
-                          ),
-                        ],
-                      ),
-              ),
+      builder: (BuildContext modalContext) {
+        return _CashfreePaymentSheet(
+          appState: appState,
+          total: total,
+          paymentMethod: _selectedPaymentMethod,
+          customerPhone: phone,
+          customerName: name,
+          instructions: instructions,
+          buildUpiContent: (onPay, amt, onCancel) =>
+              _buildUPIGatewayContent(onPay, amt, onCancel: onCancel),
+          buildCardContent: (onPay, amt, onCancel) =>
+              _buildCardGatewayContent(onPay, amt, onCancel: onCancel),
+          onConfirmed: (verifiedOrderId) {
+            if (!mounted) return;
+            appState.placeOrder(
+              _selectedPaymentMethod,
+              instructions: instructions,
+              customAmount: total,
+              customOrderId: verifiedOrderId,
+            );
+            Navigator.of(context, rootNavigator: true).pop();
+            Navigator.pushReplacement(
+              context,
+              smoothRoute(const OrderConfirmationScreen()),
             );
           },
+          onRequestDiscard: () => _showCancelPaymentDialog(modalContext),
         );
       },
     );
   }
 
-  Widget _buildUPIGatewayContent(Function([String?]) onPay, double total) {
+  Widget _buildUPIGatewayContent(
+    Function([String?]) onPay,
+    double total, {
+    VoidCallback? onCancel,
+  }) {
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
@@ -1889,7 +1617,7 @@ class _CheckoutScreenState extends State<CheckoutScreen> {
         ),
         const SizedBox(height: 12),
         OutlinedButton.icon(
-          onPressed: () => _showCancelPaymentDialog(context),
+          onPressed: onCancel ?? () => _showCancelPaymentDialog(context),
           icon: const Icon(Icons.arrow_back_rounded, size: 16, color: AppColors.textDark),
           style: OutlinedButton.styleFrom(
             foregroundColor: AppColors.textDark,
@@ -1908,9 +1636,12 @@ class _CheckoutScreenState extends State<CheckoutScreen> {
           children: [
             Icon(Icons.shield, size: 14, color: AppColors.primary),
             SizedBox(width: 4),
-            Text(
-              "Direct UPI Intent • 256-Bit Encrypted & PCI-DSS Compliant",
-              style: TextStyle(fontSize: 11, color: AppColors.textLight, fontWeight: FontWeight.bold),
+            Flexible(
+              child: Text(
+                "Direct UPI Intent • 256-Bit Encrypted & PCI-DSS Compliant",
+                textAlign: TextAlign.center,
+                style: TextStyle(fontSize: 11, color: AppColors.textLight, fontWeight: FontWeight.bold),
+              ),
             ),
           ],
         ),
@@ -1995,7 +1726,11 @@ class _CheckoutScreenState extends State<CheckoutScreen> {
     );
   }
 
-  Widget _buildCardGatewayContent(VoidCallback onPay, double total) {
+  Widget _buildCardGatewayContent(
+    VoidCallback onPay,
+    double total, {
+    VoidCallback? onCancel,
+  }) {
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
@@ -2048,7 +1783,7 @@ class _CheckoutScreenState extends State<CheckoutScreen> {
         ),
         const SizedBox(height: 12),
         OutlinedButton.icon(
-          onPressed: () => _showCancelPaymentDialog(context),
+          onPressed: onCancel ?? () => _showCancelPaymentDialog(context),
           icon: const Icon(Icons.arrow_back_rounded, size: 16, color: AppColors.textDark),
           style: OutlinedButton.styleFrom(
             foregroundColor: AppColors.textDark,
@@ -2076,5 +1811,677 @@ class _CheckoutScreenState extends State<CheckoutScreen> {
       ],
     );
   }
+}
 
+enum _PaymentSheetStage {
+  chooseMethod,
+  launching,
+  verifying,
+  pending,
+  cancelled,
+  failed,
+  expired,
+}
+
+class _CashfreePaymentSheet extends StatefulWidget {
+  final AppState appState;
+  final double total;
+  final String paymentMethod;
+  final String customerPhone;
+  final String customerName;
+  final String instructions;
+  final Widget Function(Function([String?]) onPay, double total, VoidCallback onCancel) buildUpiContent;
+  final Widget Function(VoidCallback onPay, double total, VoidCallback onCancel) buildCardContent;
+  final void Function(String verifiedOrderId) onConfirmed;
+  final Future<bool> Function() onRequestDiscard;
+
+  const _CashfreePaymentSheet({
+    required this.appState,
+    required this.total,
+    required this.paymentMethod,
+    required this.customerPhone,
+    required this.customerName,
+    required this.instructions,
+    required this.buildUpiContent,
+    required this.buildCardContent,
+    required this.onConfirmed,
+    required this.onRequestDiscard,
+  });
+
+  @override
+  State<_CashfreePaymentSheet> createState() => _CashfreePaymentSheetState();
+}
+
+class _CashfreePaymentSheetState extends State<_CashfreePaymentSheet>
+    with WidgetsBindingObserver {
+  _PaymentSheetStage _stage = _PaymentSheetStage.chooseMethod;
+  String _statusText = 'Initializing secure connection...';
+  String _detailMessage = '';
+
+  String? _activeOrderId;
+  String? _paymentSessionId;
+  CFEnvironment? _environment;
+  double? _sessionTotal;
+  String? _lastUpiAppPackage;
+
+  bool _awaitingGatewayResult = false;
+  bool _verificationInFlight = false;
+  bool _orderConfirmed = false;
+  Timer? _resumeGraceTimer;
+
+  @override
+  void initState() {
+    super.initState();
+    WidgetsBinding.instance.addObserver(this);
+  }
+
+  @override
+  void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
+    _resumeGraceTimer?.cancel();
+    super.dispose();
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (state == AppLifecycleState.resumed &&
+        _awaitingGatewayResult &&
+        !_verificationInFlight &&
+        !_orderConfirmed &&
+        _activeOrderId != null) {
+      // Allow Cashfree SDK ~700ms to deliver native ActivityResult first; if user returned manually, auto-verify.
+      _resumeGraceTimer?.cancel();
+      _resumeGraceTimer = Timer(const Duration(milliseconds: 700), () {
+        if (!mounted || !_awaitingGatewayResult || _verificationInFlight || _orderConfirmed) {
+          return;
+        }
+        _verifyGatewayOutcome(
+          orderId: _activeOrderId!,
+          fromLifecycleResume: true,
+        );
+      });
+    }
+  }
+
+  bool _looksLikeCancellation(String? code, String? message) {
+    final combined = '${code ?? ''} ${message ?? ''}'.toLowerCase();
+    return combined.contains('cancel') ||
+        combined.contains('dropped') ||
+        combined.contains('abort') ||
+        combined.contains('back');
+  }
+
+  Future<void> _launchPayment([String? upiAppPackage]) async {
+    if (_stage == _PaymentSheetStage.launching ||
+        _stage == _PaymentSheetStage.verifying ||
+        _verificationInFlight ||
+        _orderConfirmed) {
+      return;
+    }
+
+    _resumeGraceTimer?.cancel();
+    setState(() {
+      _stage = _PaymentSheetStage.launching;
+      _statusText = upiAppPackage != null
+          ? 'Opening UPI App...'
+          : 'Connecting to Cashfree...';
+      _detailMessage = '';
+      _lastUpiAppPackage = upiAppPackage;
+    });
+
+    try {
+      // Before retrying with an existing order reference, check if delayed payment actually settled on gateway
+      if (_activeOrderId != null && _sessionTotal == widget.total) {
+        final preCheck = await CashfreeService().verifyOrderPayment(
+          orderId: _activeOrderId!,
+          treatActiveAsCancelled: false,
+          maxAttempts: 1,
+        );
+        if (!mounted) return;
+        if (preCheck.isPaid) {
+          _confirmVerifiedOrder(_activeOrderId!);
+          return;
+        }
+        if (preCheck.status == PaymentVerificationStatus.expired) {
+          _activeOrderId = null;
+          _paymentSessionId = null;
+          _environment = null;
+        }
+      }
+
+      if (_activeOrderId == null ||
+          _paymentSessionId == null ||
+          _environment == null ||
+          _sessionTotal != widget.total) {
+        final String newOrderId =
+            'SW${(DateTime.now().millisecondsSinceEpoch % 10000000000).toString().padLeft(10, '0')}';
+        final sessionData = await CashfreeService().createOrderSession(
+          orderId: newOrderId,
+          orderAmount: widget.total,
+          customerPhone: widget.customerPhone,
+          customerName: widget.customerName,
+        );
+        if (!mounted) return;
+        final String envStr = sessionData['environment'] as String? ?? 'SANDBOX';
+        _activeOrderId = (sessionData['orderId'] as String?) ?? newOrderId;
+        _paymentSessionId = sessionData['paymentSessionId'] as String;
+        _environment = envStr == 'PRODUCTION' ? CFEnvironment.PRODUCTION : CFEnvironment.SANDBOX;
+        _sessionTotal = widget.total;
+      }
+
+      setState(() {
+        _awaitingGatewayResult = true;
+        _statusText = widget.paymentMethod == 'upi'
+            ? 'Waiting for UPI Payment Confirmation...'
+            : 'Opening Cashfree Secure Checkout...';
+      });
+
+      final String launchedOrderId = _activeOrderId!;
+      await CashfreeService().startCheckout(
+        orderId: launchedOrderId,
+        paymentSessionId: _paymentSessionId!,
+        environment: _environment!,
+        paymentMethod: widget.paymentMethod,
+        upiAppPackage: upiAppPackage,
+        onSuccess: (callbackOrderId) {
+          final String targetId = callbackOrderId.isNotEmpty ? callbackOrderId : launchedOrderId;
+          _verifyGatewayOutcome(
+            orderId: targetId,
+            wasErrorCallback: false,
+          );
+        },
+        onFailure: (message, failedOrderId) {
+          final String targetId = (failedOrderId != null && failedOrderId.isNotEmpty)
+              ? failedOrderId
+              : launchedOrderId;
+          _verifyGatewayOutcome(
+            orderId: targetId,
+            wasErrorCallback: true,
+            sdkErrorCode: CashfreeService().lastErrorCode,
+            sdkErrorMessage: message,
+          );
+        },
+      );
+    } catch (e) {
+      debugPrint('[Cashfree Session Error]: $e');
+      if (!mounted) return;
+      setState(() {
+        _awaitingGatewayResult = false;
+        _stage = _PaymentSheetStage.failed;
+        _statusText = 'Unable to Start Payment';
+        _detailMessage = e.toString().replaceFirst('Exception: ', '');
+      });
+    }
+  }
+
+  Future<void> _verifyGatewayOutcome({
+    required String orderId,
+    bool wasErrorCallback = false,
+    bool fromLifecycleResume = false,
+    String? sdkErrorCode,
+    String? sdkErrorMessage,
+  }) async {
+    _resumeGraceTimer?.cancel();
+    _awaitingGatewayResult = false;
+    if (!mounted || _verificationInFlight || _orderConfirmed) return;
+
+    setState(() {
+      _verificationInFlight = true;
+      _stage = _PaymentSheetStage.verifying;
+      _statusText = 'Verifying Payment...';
+      _detailMessage = 'Confirming actual transaction status with Cashfree server.';
+    });
+
+    try {
+      final bool looksCancelled =
+          wasErrorCallback && _looksLikeCancellation(sdkErrorCode, sdkErrorMessage);
+      final verification = await CashfreeService().verifyOrderPayment(
+        orderId: orderId,
+        sdkHintCode: sdkErrorCode,
+        sdkHintMessage: sdkErrorMessage,
+        treatActiveAsCancelled: looksCancelled,
+        maxAttempts: looksCancelled ? 1 : (fromLifecycleResume ? 2 : 3),
+      );
+
+      if (!mounted || _orderConfirmed) return;
+
+      switch (verification.status) {
+        case PaymentVerificationStatus.paid:
+          _confirmVerifiedOrder(orderId);
+          return;
+        case PaymentVerificationStatus.cancelled:
+          setState(() {
+            _verificationInFlight = false;
+            _stage = _PaymentSheetStage.cancelled;
+            _statusText = 'Payment Cancelled';
+            _detailMessage =
+                'Your payment was cancelled. Your order has not been placed and all items remain safely in your cart.';
+          });
+          return;
+        case PaymentVerificationStatus.failed:
+          setState(() {
+            _verificationInFlight = false;
+            _stage = _PaymentSheetStage.failed;
+            _statusText = 'Payment Failed';
+            _detailMessage = verification.message;
+          });
+          return;
+        case PaymentVerificationStatus.expired:
+          setState(() {
+            _verificationInFlight = false;
+            _activeOrderId = null;
+            _paymentSessionId = null;
+            _environment = null;
+            _stage = _PaymentSheetStage.expired;
+            _statusText = 'Payment Session Expired';
+            _detailMessage =
+                'This payment session expired before confirmation. Your cart items are still saved.';
+          });
+          return;
+        case PaymentVerificationStatus.pending:
+          setState(() {
+            _verificationInFlight = false;
+            _stage = _PaymentSheetStage.pending;
+            _statusText = 'Payment Pending Verification';
+            _detailMessage = verification.isTransientError
+                ? 'Could not confirm payment with server yet. Please tap Check Status or wait a moment — do not repay until verified.'
+                : 'Your UPI/bank payment is still pending confirmation. Your cart is preserved until status is confirmed.';
+          });
+          return;
+      }
+    } catch (e) {
+      if (!mounted) return;
+      setState(() {
+        _verificationInFlight = false;
+        _stage = _PaymentSheetStage.pending;
+        _statusText = 'Payment Pending Verification';
+        _detailMessage = 'Temporary connection issue while checking status. Tap Check Status to verify.';
+      });
+    }
+  }
+
+  void _confirmVerifiedOrder(String orderId) {
+    if (_orderConfirmed) return;
+    _orderConfirmed = true;
+    _verificationInFlight = false;
+    _awaitingGatewayResult = false;
+    _resumeGraceTimer?.cancel();
+    widget.onConfirmed(orderId);
+  }
+
+  Future<void> _handleSafeDismiss() async {
+    if (_verificationInFlight) return;
+    if (_activeOrderId != null &&
+        (_stage == _PaymentSheetStage.launching || _stage == _PaymentSheetStage.pending)) {
+      await _verifyGatewayOutcome(
+        orderId: _activeOrderId!,
+        wasErrorCallback: true,
+        sdkErrorMessage: 'cancelled by user',
+      );
+      if (!mounted || _orderConfirmed) return;
+      if (_stage == _PaymentSheetStage.cancelled ||
+          _stage == _PaymentSheetStage.failed ||
+          _stage == _PaymentSheetStage.expired) {
+        return;
+      }
+    }
+    await widget.onRequestDiscard();
+  }
+
+  Widget _buildStatusCard({
+    required IconData icon,
+    required Color accentColor,
+    required Color bgColor,
+    required String title,
+    required String subtitle,
+    required List<Widget> actions,
+  }) {
+    return Padding(
+      padding: const EdgeInsets.all(24),
+      child: Column(
+        mainAxisAlignment: MainAxisAlignment.center,
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          Center(
+            child: Container(
+              padding: const EdgeInsets.all(16),
+              decoration: BoxDecoration(color: bgColor, shape: BoxShape.circle),
+              child: Icon(icon, size: 40, color: accentColor),
+            ),
+          ),
+          const SizedBox(height: 16),
+          Text(
+            title,
+            textAlign: TextAlign.center,
+            style: const TextStyle(
+              fontSize: 18,
+              fontWeight: FontWeight.w800,
+              color: AppColors.textDark,
+            ),
+          ),
+          const SizedBox(height: 8),
+          Text(
+            subtitle,
+            textAlign: TextAlign.center,
+            style: const TextStyle(
+              fontSize: 13.5,
+              color: AppColors.textLight,
+              height: 1.45,
+            ),
+          ),
+          if (_activeOrderId != null) ...[
+            const SizedBox(height: 12),
+            Center(
+              child: Container(
+                padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
+                decoration: BoxDecoration(
+                  color: Colors.grey.shade100,
+                  borderRadius: BorderRadius.circular(8),
+                ),
+                child: Text(
+                  'Ref: $_activeOrderId • ₹${widget.total.toStringAsFixed(0)}',
+                  style: TextStyle(
+                    fontSize: 11.5,
+                    fontWeight: FontWeight.w700,
+                    color: Colors.grey.shade700,
+                  ),
+                ),
+              ),
+            ),
+          ],
+          const SizedBox(height: 22),
+          ...actions,
+        ],
+      ),
+    );
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return PopScope(
+      canPop: false,
+      onPopInvokedWithResult: (didPop, result) async {
+        if (didPop) return;
+        await _handleSafeDismiss();
+      },
+      child: Container(
+        height: MediaQuery.of(context).size.height * 0.72,
+        decoration: const BoxDecoration(
+          color: Colors.white,
+          borderRadius: BorderRadius.only(
+            topLeft: Radius.circular(24),
+            topRight: Radius.circular(24),
+          ),
+        ),
+        child: _stage == _PaymentSheetStage.launching || _stage == _PaymentSheetStage.verifying
+            ? Padding(
+                padding: const EdgeInsets.symmetric(horizontal: 24),
+                child: Column(
+                  mainAxisAlignment: MainAxisAlignment.center,
+                  children: [
+                    const CircularProgressIndicator(
+                      color: AppColors.primary,
+                      strokeWidth: 4.5,
+                    ),
+                    const SizedBox(height: 24),
+                    Text(
+                      _statusText,
+                      textAlign: TextAlign.center,
+                      style: const TextStyle(
+                        fontSize: 16.5,
+                        fontWeight: FontWeight.bold,
+                        color: AppColors.textDark,
+                      ),
+                    ),
+                    const SizedBox(height: 8),
+                    Text(
+                      _detailMessage.isNotEmpty
+                          ? _detailMessage
+                          : 'Please complete the request in your UPI app. Your cart is safe.',
+                      textAlign: TextAlign.center,
+                      style: const TextStyle(
+                        fontSize: 12.5,
+                        color: AppColors.textLight,
+                        height: 1.4,
+                      ),
+                    ),
+                    if (_stage == _PaymentSheetStage.launching) ...[
+                      const SizedBox(height: 24),
+                      if (_activeOrderId != null)
+                        Padding(
+                          padding: const EdgeInsets.only(bottom: 10),
+                          child: ElevatedButton.icon(
+                            onPressed: () => _verifyGatewayOutcome(
+                              orderId: _activeOrderId!,
+                              fromLifecycleResume: true,
+                            ),
+                            icon: const Icon(Icons.refresh_rounded, size: 17),
+                            style: ElevatedButton.styleFrom(
+                              backgroundColor: AppColors.primary,
+                              foregroundColor: Colors.white,
+                              shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(10)),
+                            ),
+                            label: const Text('Check Payment Status'),
+                          ),
+                        ),
+                      OutlinedButton.icon(
+                        onPressed: _handleSafeDismiss,
+                        icon: const Icon(Icons.close_rounded, size: 16, color: Colors.redAccent),
+                        style: OutlinedButton.styleFrom(
+                          foregroundColor: Colors.redAccent,
+                          side: BorderSide(color: Colors.red.shade200, width: 1.2),
+                          shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(10)),
+                          padding: const EdgeInsets.symmetric(horizontal: 18, vertical: 10),
+                        ),
+                        label: const Text(
+                          'Cancel & Keep Cart',
+                          style: TextStyle(fontWeight: FontWeight.bold, fontSize: 13),
+                        ),
+                      ),
+                    ],
+                  ],
+                ),
+              )
+            : _stage == _PaymentSheetStage.pending
+                ? _buildStatusCard(
+                    icon: Icons.hourglass_top_rounded,
+                    accentColor: Colors.amber.shade800,
+                    bgColor: Colors.amber.shade50,
+                    title: _statusText,
+                    subtitle: _detailMessage,
+                    actions: [
+                      ElevatedButton.icon(
+                        onPressed: () => _verifyGatewayOutcome(
+                          orderId: _activeOrderId!,
+                          fromLifecycleResume: true,
+                        ),
+                        icon: const Icon(Icons.sync_rounded, size: 18),
+                        style: ElevatedButton.styleFrom(
+                          backgroundColor: AppColors.primary,
+                          foregroundColor: Colors.white,
+                          minimumSize: const Size.fromHeight(46),
+                          shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(12)),
+                        ),
+                        label: const Text('Refresh / Verify Payment Status'),
+                      ),
+                      const SizedBox(height: 10),
+                      OutlinedButton(
+                        onPressed: () => setState(() => _stage = _PaymentSheetStage.chooseMethod),
+                        style: OutlinedButton.styleFrom(
+                          minimumSize: const Size.fromHeight(44),
+                          shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(12)),
+                        ),
+                        child: const Text('Retry With Another App'),
+                      ),
+                      const SizedBox(height: 8),
+                      TextButton(
+                        onPressed: () => Navigator.of(context).pop(),
+                        child: const Text('Return to Checkout (Keep Cart)'),
+                      ),
+                    ],
+                  )
+                : (_stage == _PaymentSheetStage.cancelled ||
+                        _stage == _PaymentSheetStage.failed ||
+                        _stage == _PaymentSheetStage.expired)
+                    ? _buildStatusCard(
+                        icon: _stage == _PaymentSheetStage.failed
+                            ? Icons.error_outline_rounded
+                            : Icons.cancel_outlined,
+                        accentColor: _stage == _PaymentSheetStage.failed
+                            ? Colors.red.shade700
+                            : Colors.orange.shade800,
+                        bgColor: _stage == _PaymentSheetStage.failed
+                            ? Colors.red.shade50
+                            : Colors.orange.shade50,
+                        title: _statusText,
+                        subtitle: _detailMessage,
+                        actions: [
+                          ElevatedButton.icon(
+                            onPressed: () => _launchPayment(_lastUpiAppPackage),
+                            icon: const Icon(Icons.refresh_rounded, size: 18),
+                            style: ElevatedButton.styleFrom(
+                              backgroundColor: AppColors.primary,
+                              foregroundColor: Colors.white,
+                              minimumSize: const Size.fromHeight(46),
+                              shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(12)),
+                            ),
+                            label: const Text('Retry Payment'),
+                          ),
+                          const SizedBox(height: 10),
+                          OutlinedButton(
+                            onPressed: () => setState(() => _stage = _PaymentSheetStage.chooseMethod),
+                            style: OutlinedButton.styleFrom(
+                              minimumSize: const Size.fromHeight(44),
+                              shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(12)),
+                            ),
+                            child: const Text('Choose Different UPI App'),
+                          ),
+                          const SizedBox(height: 8),
+                          TextButton(
+                            onPressed: () => Navigator.of(context).pop(),
+                            child: const Text('Back to Checkout & Keep Cart'),
+                          ),
+                        ],
+                      )
+                    : Column(
+                        crossAxisAlignment: CrossAxisAlignment.stretch,
+                        children: [
+                          Padding(
+                            padding: const EdgeInsets.symmetric(horizontal: 20, vertical: 16),
+                            child: Row(
+                              mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                              children: [
+                                Expanded(
+                                  child: Column(
+                                    crossAxisAlignment: CrossAxisAlignment.start,
+                                    children: [
+                                      const Text(
+                                        "SECURE GATEWAY",
+                                        style: TextStyle(
+                                          fontSize: 10,
+                                          fontWeight: FontWeight.bold,
+                                          letterSpacing: 1.5,
+                                          color: AppColors.primary,
+                                        ),
+                                      ),
+                                      const SizedBox(height: 4),
+                                      Row(
+                                        children: [
+                                          const Icon(Icons.lock, size: 14, color: Colors.grey),
+                                          const SizedBox(width: 4),
+                                          Flexible(
+                                            child: Text(
+                                              "CASHFREE PAYMENTS",
+                                              overflow: TextOverflow.ellipsis,
+                                              style: TextStyle(
+                                                fontSize: 14,
+                                                fontWeight: FontWeight.w900,
+                                                color: Colors.grey.shade800,
+                                              ),
+                                            ),
+                                          ),
+                                        ],
+                                      ),
+                                    ],
+                                  ),
+                                ),
+                                const SizedBox(width: 8),
+                                InkWell(
+                                  onTap: () => Navigator.of(context).pop(),
+                                  borderRadius: BorderRadius.circular(20),
+                                  child: Container(
+                                    padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 7),
+                                    decoration: BoxDecoration(
+                                      color: Colors.red.shade50,
+                                      borderRadius: BorderRadius.circular(20),
+                                      border: Border.all(color: Colors.red.shade200, width: 1.2),
+                                    ),
+                                    child: Row(
+                                      mainAxisSize: MainAxisSize.min,
+                                      children: [
+                                        Icon(Icons.close_rounded, size: 16, color: Colors.red.shade700),
+                                        const SizedBox(width: 4),
+                                        Text(
+                                          "Cancel",
+                                          style: TextStyle(
+                                            fontSize: 13,
+                                            fontWeight: FontWeight.bold,
+                                            color: Colors.red.shade700,
+                                          ),
+                                        ),
+                                      ],
+                                    ),
+                                  ),
+                                ),
+                              ],
+                            ),
+                          ),
+                          const Divider(height: 1, thickness: 1),
+                          Container(
+                            color: Colors.grey.shade50,
+                            padding: const EdgeInsets.symmetric(vertical: 16, horizontal: 24),
+                            child: Row(
+                              mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                              children: [
+                                const Text(
+                                  "Order Total",
+                                  style: TextStyle(
+                                    fontSize: 14,
+                                    fontWeight: FontWeight.bold,
+                                    color: AppColors.textDark,
+                                  ),
+                                ),
+                                Text(
+                                  "₹${widget.total.toStringAsFixed(0)}",
+                                  style: const TextStyle(
+                                    fontSize: 20,
+                                    fontWeight: FontWeight.w900,
+                                    color: AppColors.primary,
+                                  ),
+                                ),
+                              ],
+                            ),
+                          ),
+                          const Divider(height: 1, thickness: 1),
+                          Expanded(
+                            child: SingleChildScrollView(
+                              padding: const EdgeInsets.all(24),
+                              child: widget.paymentMethod == 'upi'
+                                  ? widget.buildUpiContent(
+                                      _launchPayment,
+                                      widget.total,
+                                      () => Navigator.of(context).pop(),
+                                    )
+                                  : widget.buildCardContent(
+                                      () => _launchPayment(),
+                                      widget.total,
+                                      () => Navigator.of(context).pop(),
+                                    ),
+                            ),
+                          ),
+                        ],
+                      ),
+      ),
+    );
+  }
 }

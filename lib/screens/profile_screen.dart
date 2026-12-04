@@ -401,7 +401,7 @@ class ProfileScreen extends StatelessWidget {
                 Navigator.pushNamedAndRemoveUntil(context, '/login', (route) => false);
               },
             ),
-            SizedBox(height: showBackButton ? 32 : 100), // Clearance for floating dock
+            const SizedBox(height: 20),
           ],
         ),
       ),

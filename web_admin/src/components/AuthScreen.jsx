@@ -1,6 +1,6 @@
 import React, { useState, useEffect } from 'react';
 import { supabase, saveOtpSession, buildOtpSession } from '../supabase';
-import { formatPhoneE164 } from '../config';
+import { AUTH_API_URL, formatPhoneE164 } from '../config';
 
 const MSG91_WIDGET_ID = import.meta.env.VITE_MSG91_WIDGET_ID || '366a6c72486d383432333133';
 const MSG91_AUTH_TOKEN = import.meta.env.VITE_MSG91_AUTH_KEY || '581008TyjZUr05p26acd2169P1';
@@ -534,7 +534,36 @@ export default function AuthScreen({ onLoginSuccess }) {
         throw new Error('Access Denied: You do not have active admin permissions.');
       }
 
-      await msg91VerifyOTP(otpReqId, otpCode.trim());
+      let backendToken = null;
+      let usedBackendVerify = false;
+      try {
+        const backendRes = await fetch(`${AUTH_API_URL}/api/auth/verify-otp`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
+          body: JSON.stringify({
+            phone: formatPhoneE164(phoneDigits),
+            otp: otpCode.trim(),
+            reqId: otpReqId,
+          }),
+        });
+        const backendData = await backendRes.json().catch(() => ({}));
+        if (backendRes.ok && backendData?.token) {
+          backendToken = backendData.token;
+          usedBackendVerify = true;
+        } else if (backendRes.status === 400) {
+          throw new Error(backendData?.error || 'Invalid OTP code.');
+        }
+      } catch (backendErr) {
+        if (backendErr?.message && /otp|invalid|expired|match/i.test(backendErr.message)) {
+          throw backendErr;
+        }
+        // Backend unreachable or transient error — fall back to direct MSG91 verification
+      }
+
+      if (!usedBackendVerify) {
+        await msg91VerifyOTP(otpReqId, otpCode.trim());
+      }
+
       const profile = await saveAdminProfile({
         id: phoneDigits,
         name: adminRecord?.name || 'Admin',
@@ -545,6 +574,7 @@ export default function AuthScreen({ onLoginSuccess }) {
       const session = buildOtpSession({
         phone: phoneDigits,
         name: profile.full_name || adminRecord?.name || 'Admin',
+        token: backendToken,
         role: adminRecord?.role || 'admin',
       });
       saveOtpSession(session);

@@ -102,7 +102,7 @@ class _AddAddressScreenState extends State<AddAddressScreen> {
                       _buildTextField(
                         controller: _mobileController,
                         label: 'Contact Mobile Number',
-                        hint: '9876543210',
+                        hint: 'Enter 10-digit mobile number',
                         keyboardType: TextInputType.phone,
                         maxLength: 10,
                         validator: (v) => v == null || v.length != 10 ? 'Please enter a 10-digit number' : null,
@@ -111,14 +111,14 @@ class _AddAddressScreenState extends State<AddAddressScreen> {
                       _buildTextField(
                         controller: _addressController,
                         label: 'Address (House No, Building, Street)',
-                        hint: '123, MG Road',
+                        hint: 'Enter your address',
                         validator: (v) => v == null || v.isEmpty ? 'Please enter address details' : null,
                       ),
                       const SizedBox(height: 16),
                       _buildTextField(
                         controller: _landmarkController,
                         label: 'Landmark (Optional)',
-                        hint: 'Near Metro Station',
+                        hint: 'Near prominent landmark',
                         required: false,
                       ),
                       const SizedBox(height: 16),
@@ -128,7 +128,7 @@ class _AddAddressScreenState extends State<AddAddressScreen> {
                             child: _buildTextField(
                               controller: _cityController,
                               label: 'City',
-                              hint: 'Delhi',
+                              hint: 'Enter your city',
                               validator: (v) => v == null || v.isEmpty ? 'Required' : null,
                             ),
                           ),
@@ -137,7 +137,7 @@ class _AddAddressScreenState extends State<AddAddressScreen> {
                             child: _buildTextField(
                               controller: _pinController,
                               label: 'Pin Code',
-                              hint: '110001',
+                              hint: 'Enter pincode',
                               keyboardType: TextInputType.number,
                               maxLength: 6,
                               validator: (v) => v == null || v.length != 6 ? 'Enter 6 digit PIN' : null,

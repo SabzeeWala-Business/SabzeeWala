@@ -183,7 +183,7 @@ class _CategoryScreenState extends State<CategoryScreen>
             width: 78,
             color: const Color(0xFFF4F6F4),
             child: ListView.builder(
-              padding: const EdgeInsets.only(bottom: 96),
+              padding: const EdgeInsets.only(bottom: 16),
               itemCount: categoriesList.length,
               itemBuilder: (context, index) {
                 final category = categoriesList[index];
@@ -240,9 +240,13 @@ class _CategoryScreenState extends State<CategoryScreen>
                                     } else {
                                       return CachedNetworkImage(
                                         imageUrl: resolved,
+                                        cacheKey: resolved,
                                         fit: BoxFit.cover,
-                                        maxWidthDiskCache: 60,
-                                        maxHeightDiskCache: 60,
+                                        memCacheWidth: 360,
+                                        fadeInDuration: Duration.zero,
+                                        fadeOutDuration: Duration.zero,
+                                        placeholderFadeInDuration: Duration.zero,
+                                        useOldImageOnUrlChange: true,
                                         errorWidget: (context, url, error) =>
                                             Container(
                                               color: AppColors.primary.withOpacity(0.1),
@@ -376,11 +380,7 @@ class _CategoryScreenState extends State<CategoryScreen>
                       : GridView.builder(
                           cacheExtent: 400,
                           physics: const BouncingScrollPhysics(),
-                          padding: const EdgeInsets.only(
-                            left: 8,
-                            right: 8,
-                            bottom: 96, // Ample clearance above the floating dock
-                          ),
+                          padding: const EdgeInsets.fromLTRB(8, 0, 8, 16),
                           itemCount: displayedProducts.length,
                           gridDelegate:
                               const SliverGridDelegateWithFixedCrossAxisCount(

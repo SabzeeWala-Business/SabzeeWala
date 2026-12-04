@@ -15,6 +15,32 @@ import '../constants/app_env.dart';
 typedef PaymentSuccessCallback = void Function(String orderId);
 typedef PaymentFailureCallback = void Function(String message, String? orderId);
 
+enum PaymentVerificationStatus {
+  paid,
+  pending,
+  cancelled,
+  failed,
+  expired,
+}
+
+class OrderPaymentVerificationResult {
+  final PaymentVerificationStatus status;
+  final bool isPaid;
+  final String rawGatewayStatus;
+  final double? verifiedAmount;
+  final String message;
+  final bool isTransientError;
+
+  const OrderPaymentVerificationResult({
+    required this.status,
+    required this.isPaid,
+    required this.rawGatewayStatus,
+    this.verifiedAmount,
+    required this.message,
+    this.isTransientError = false,
+  });
+}
+
 class CashfreeService {
   static final CashfreeService _instance = CashfreeService._internal();
   factory CashfreeService() => _instance;
@@ -27,7 +53,38 @@ class CashfreeService {
   PaymentSuccessCallback? _onSuccess;
   PaymentFailureCallback? _onFailure;
   String? _activeOrderId;
+  String? _lastErrorCode;
+  String? _lastErrorMessage;
   CFSession? _lastSession;
+
+  String? get lastErrorCode => _lastErrorCode;
+  String? get lastErrorMessage => _lastErrorMessage;
+
+  @visibleForTesting
+  http.Client? testHttpClient;
+
+  @visibleForTesting
+  Duration? testVerifyRetryDelay;
+
+  @visibleForTesting
+  Future<void> Function({
+    required String orderId,
+    required String paymentSessionId,
+    required CFEnvironment environment,
+    required String paymentMethod,
+    String? upiAppPackage,
+    required PaymentSuccessCallback onSuccess,
+    required PaymentFailureCallback onFailure,
+  })? testStartCheckoutHandler;
+
+  @visibleForTesting
+  Future<Map<String, dynamic>> Function({
+    required String orderId,
+    required double orderAmount,
+    required String customerPhone,
+    String? customerName,
+    String? customerEmail,
+  })? testCreateOrderSessionHandler;
 
   /// Always use PRODUCTION for Play Store builds
   static bool useProduction = true;
@@ -94,6 +151,8 @@ class CashfreeService {
       }
     }
 
+    _lastErrorCode = errorResponse.getCode();
+    _lastErrorMessage = errorResponse.getMessage();
     _onFailure?.call(
       errorResponse.getMessage() ?? 'Payment failed or cancelled',
       orderId.isNotEmpty ? orderId : _activeOrderId,
@@ -112,6 +171,16 @@ class CashfreeService {
     String? customerEmail,
     String? customBackendUrl,
   }) async {
+    if (testCreateOrderSessionHandler != null) {
+      return testCreateOrderSessionHandler!(
+        orderId: orderId,
+        orderAmount: orderAmount,
+        customerPhone: customerPhone,
+        customerName: customerName,
+        customerEmail: customerEmail,
+      );
+    }
+
     final String? activeBackend = customBackendUrl ?? cloudBackendUrl;
 
     // 1. If a live production cloud URL is provided (e.g. https://api.sabzeewala.com), use it:
@@ -257,6 +326,9 @@ class CashfreeService {
     String? customerEmail,
     String? customBackendUrl,
   }) async {
+    if (orderAmount < 100) {
+      throw Exception('Minimum wallet recharge amount is ₹100.');
+    }
     final cleanPhone = customerPhone.replaceAll(RegExp(r'\D'), '');
     final phone10 = cleanPhone.length >= 10
         ? cleanPhone.substring(cleanPhone.length - 10)
@@ -450,6 +522,302 @@ class CashfreeService {
     }
   }
 
+  /// Classifies a gateway status + optional SDK hint strictly (PAID only when genuinely paid).
+  static PaymentVerificationStatus classifyGatewayOutcome({
+    required String gatewayOrderStatus,
+    required bool gatewayIsPaid,
+    String? sdkHintCode,
+    String? sdkHintMessage,
+    bool treatActiveAsCancelled = false,
+  }) {
+    final norm = gatewayOrderStatus.trim().toUpperCase();
+
+    if (norm == 'PAID' || (gatewayIsPaid && (norm.isEmpty || norm == 'SUCCESS'))) {
+      return PaymentVerificationStatus.paid;
+    }
+    if (norm == 'EXPIRED') {
+      return PaymentVerificationStatus.expired;
+    }
+    if (norm == 'CANCELLED' || norm == 'CANCELED' || norm == 'USER_DROPPED' || norm == 'TERMINATED') {
+      return PaymentVerificationStatus.cancelled;
+    }
+    if (norm == 'FAILED' || norm == 'FAILURE') {
+      return PaymentVerificationStatus.failed;
+    }
+
+    final hint = '${sdkHintCode ?? ''} ${sdkHintMessage ?? ''}'.toLowerCase();
+    if (treatActiveAsCancelled ||
+        hint.contains('cancel') ||
+        hint.contains('dropped') ||
+        hint.contains('abort') ||
+        hint.contains('back')) {
+      return PaymentVerificationStatus.cancelled;
+    }
+    if (hint.contains('fail') || hint.contains('declin') || hint.contains('insufficient') || hint.contains('error')) {
+      return PaymentVerificationStatus.failed;
+    }
+
+    return PaymentVerificationStatus.pending;
+  }
+
+  /// Authoritative server-side order payment verification for checkout orders (`GET /api/cashfree/order-status/:orderId`).
+  /// Never assumes payment success from client callbacks or app-switch returns.
+  Future<OrderPaymentVerificationResult> verifyOrderPayment({
+    required String orderId,
+    String? sdkHintCode,
+    String? sdkHintMessage,
+    bool treatActiveAsCancelled = false,
+    String? customBackendUrl,
+    http.Client? httpClient,
+    Duration retryDelay = const Duration(seconds: 2),
+    int maxAttempts = 3,
+  }) async {
+    final Duration effectiveRetryDelay = testVerifyRetryDelay ?? retryDelay;
+    final String activeBackend = customBackendUrl ?? cloudBackendUrl ?? backendBaseUrl;
+    final client = httpClient ?? testHttpClient ?? http.Client();
+    final bool shouldCloseClient = httpClient == null && testHttpClient == null;
+    bool hadTransientError = false;
+    String lastRawStatus = 'UNKNOWN';
+    String lastMessage = 'Unable to confirm payment status yet.';
+    double? lastAmount;
+
+    try {
+      if (activeBackend.isNotEmpty) {
+        final String url =
+            '${activeBackend.replaceAll(RegExp(r'/+$'), '')}/api/cashfree/order-status/${Uri.encodeComponent(orderId)}';
+
+        // If user explicitly cancelled/dropped, check server once immediately so true PAID still wins without slow polling
+        final int effectiveAttempts =
+            (treatActiveAsCancelled || (sdkHintMessage ?? '').toLowerCase().contains('cancel'))
+                ? 1
+                : maxAttempts;
+
+        for (int attempt = 1; attempt <= effectiveAttempts; attempt++) {
+          try {
+            debugPrint('[Cashfree Order] Verifying payment status (attempt $attempt/$effectiveAttempts): $url');
+            final response = await client
+                .get(Uri.parse(url), headers: {'Accept': 'application/json'})
+                .timeout(const Duration(seconds: 20));
+
+            Map<String, dynamic> body = {};
+            try {
+              final decoded = jsonDecode(response.body);
+              if (decoded is Map<String, dynamic>) body = decoded;
+            } catch (_) {}
+
+            if (response.statusCode == 200) {
+              final Map<String, dynamic> gwData =
+                  body['data'] is Map<String, dynamic> ? body['data'] as Map<String, dynamic> : {};
+              final String rawStatus = (body['orderStatus'] ?? gwData['order_status'] ?? 'ACTIVE').toString().toUpperCase();
+              final bool gwPaid = body['isPaid'] == true || rawStatus == 'PAID';
+              final double? amt = (gwData['order_amount'] as num?)?.toDouble();
+
+              lastRawStatus = rawStatus;
+              lastAmount = amt;
+
+              final classified = classifyGatewayOutcome(
+                gatewayOrderStatus: rawStatus,
+                gatewayIsPaid: gwPaid,
+                sdkHintCode: sdkHintCode,
+                sdkHintMessage: sdkHintMessage,
+                treatActiveAsCancelled: treatActiveAsCancelled,
+              );
+
+              if (classified == PaymentVerificationStatus.paid) {
+                return OrderPaymentVerificationResult(
+                  status: PaymentVerificationStatus.paid,
+                  isPaid: true,
+                  rawGatewayStatus: rawStatus,
+                  verifiedAmount: amt,
+                  message: 'Payment verified by gateway.',
+                );
+              }
+
+              if (classified == PaymentVerificationStatus.expired ||
+                  classified == PaymentVerificationStatus.cancelled ||
+                  classified == PaymentVerificationStatus.failed) {
+                return OrderPaymentVerificationResult(
+                  status: classified,
+                  isPaid: false,
+                  rawGatewayStatus: rawStatus,
+                  verifiedAmount: amt,
+                  message: classified == PaymentVerificationStatus.expired
+                      ? 'Payment session expired before completion.'
+                      : classified == PaymentVerificationStatus.cancelled
+                          ? 'Payment was cancelled before completion.'
+                          : (sdkHintMessage?.isNotEmpty == true ? sdkHintMessage! : 'Payment failed on gateway.'),
+                );
+              }
+
+              // Pending / ACTIVE: poll briefly if delayed settlement might complete
+              if (attempt < effectiveAttempts) {
+                if (effectiveRetryDelay > Duration.zero) await Future.delayed(effectiveRetryDelay);
+                continue;
+              }
+
+              return OrderPaymentVerificationResult(
+                status: PaymentVerificationStatus.pending,
+                isPaid: false,
+                rawGatewayStatus: rawStatus,
+                verifiedAmount: amt,
+                message: 'Payment confirmation is pending from your bank/UPI app.',
+              );
+            }
+
+            if (response.statusCode >= 500 || response.statusCode == 408 || response.statusCode == 429) {
+              hadTransientError = true;
+              lastMessage = body['error']?.toString() ?? 'Gateway verification temporarily unavailable.';
+              if (attempt < effectiveAttempts && effectiveRetryDelay > Duration.zero) {
+                await Future.delayed(effectiveRetryDelay * attempt);
+                continue;
+              }
+            } else {
+              lastMessage = body['error']?.toString() ?? 'Order status could not be verified.';
+              break;
+            }
+          } catch (e) {
+            hadTransientError = true;
+            lastMessage = 'Network delay while verifying payment status.';
+            debugPrint('[Cashfree Order] Verify attempt $attempt error: $e');
+            if (attempt < effectiveAttempts && effectiveRetryDelay > Duration.zero) {
+              await Future.delayed(effectiveRetryDelay * attempt);
+            }
+          }
+        }
+      }
+
+      // Direct Cashfree order check fallback (only when server secret is explicitly available)
+      final bool isLive = useProduction && liveAppId.isNotEmpty;
+      final String activeAppId = isLive ? liveAppId : sandboxAppId;
+      final String activeSecret = isLive ? liveSecretKey : sandboxSecretKey;
+      if (activeAppId.isNotEmpty && activeSecret.isNotEmpty) {
+        try {
+          final String targetUrl = isLive
+              ? 'https://api.cashfree.com/pg/orders/$orderId'
+              : 'https://sandbox.cashfree.com/pg/orders/$orderId';
+          final response = await client
+              .get(
+                Uri.parse(targetUrl),
+                headers: {
+                  'x-client-id': activeAppId,
+                  'x-client-secret': activeSecret,
+                  'x-api-version': '2023-08-01',
+                },
+              )
+              .timeout(const Duration(seconds: 12));
+          final data = jsonDecode(response.body);
+          if (response.statusCode == 200 && data is Map<String, dynamic>) {
+            final String rawStatus = (data['order_status'] ?? 'ACTIVE').toString().toUpperCase();
+            final double? amt = (data['order_amount'] as num?)?.toDouble();
+            final classified = classifyGatewayOutcome(
+              gatewayOrderStatus: rawStatus,
+              gatewayIsPaid: rawStatus == 'PAID',
+              sdkHintCode: sdkHintCode,
+              sdkHintMessage: sdkHintMessage,
+              treatActiveAsCancelled: treatActiveAsCancelled,
+            );
+            return OrderPaymentVerificationResult(
+              status: classified,
+              isPaid: classified == PaymentVerificationStatus.paid,
+              rawGatewayStatus: rawStatus,
+              verifiedAmount: amt,
+              message: classified == PaymentVerificationStatus.paid
+                  ? 'Payment verified with Cashfree.'
+                  : 'Gateway status: $rawStatus',
+            );
+          }
+        } catch (e) {
+          hadTransientError = true;
+          debugPrint('[Cashfree Order] Direct verify error: $e');
+        }
+      }
+
+      final fallbackStatus = classifyGatewayOutcome(
+        gatewayOrderStatus: lastRawStatus,
+        gatewayIsPaid: false,
+        sdkHintCode: sdkHintCode,
+        sdkHintMessage: sdkHintMessage,
+        treatActiveAsCancelled: treatActiveAsCancelled,
+      );
+
+      return OrderPaymentVerificationResult(
+        status: fallbackStatus,
+        isPaid: false,
+        rawGatewayStatus: lastRawStatus,
+        verifiedAmount: lastAmount,
+        message: lastMessage,
+        isTransientError: hadTransientError,
+      );
+    } finally {
+      if (shouldCloseClient) {
+        client.close();
+      }
+    }
+  }
+
+  /// Calls backend 10-minute order cancellation & automatic original-source refund endpoint
+  Future<Map<String, dynamic>> cancelOrderWithRefund({
+    required String orderId,
+    required String userId,
+    String reason = 'Cancelled by customer within 10-minute window',
+    String? customBackendUrl,
+    http.Client? httpClient,
+  }) async {
+    final String activeBackend = customBackendUrl ?? cloudBackendUrl ?? backendBaseUrl;
+    final client = httpClient ?? testHttpClient ?? http.Client();
+    final bool shouldCloseClient = httpClient == null && testHttpClient == null;
+
+    try {
+      final String url =
+          '${activeBackend.replaceAll(RegExp(r'/+$'), '')}/api/orders/${Uri.encodeComponent(orderId)}/cancel';
+      final response = await client
+          .post(
+            Uri.parse(url),
+            headers: {'Content-Type': 'application/json', 'Accept': 'application/json'},
+            body: jsonEncode({'userId': userId, 'reason': reason}),
+          )
+          .timeout(const Duration(seconds: 25));
+
+      final Map<String, dynamic> data = jsonDecode(response.body) as Map<String, dynamic>;
+      if (response.statusCode == 200 && data['success'] == true) {
+        return data;
+      }
+      throw Exception(data['error']?.toString() ?? 'Could not cancel order.');
+    } finally {
+      if (shouldCloseClient) {
+        client.close();
+      }
+    }
+  }
+
+  /// Fetches live synced refund status & gateway reconciliation for a cancelled order
+  Future<Map<String, dynamic>> fetchOrderRefundStatus({
+    required String orderId,
+    String? customBackendUrl,
+    http.Client? httpClient,
+  }) async {
+    final String activeBackend = customBackendUrl ?? cloudBackendUrl ?? backendBaseUrl;
+    final client = httpClient ?? testHttpClient ?? http.Client();
+    final bool shouldCloseClient = httpClient == null && testHttpClient == null;
+
+    try {
+      final String url =
+          '${activeBackend.replaceAll(RegExp(r'/+$'), '')}/api/orders/${Uri.encodeComponent(orderId)}/refund-status';
+      final response = await client
+          .get(Uri.parse(url), headers: {'Accept': 'application/json'})
+          .timeout(const Duration(seconds: 20));
+      final Map<String, dynamic> data = jsonDecode(response.body) as Map<String, dynamic>;
+      if (response.statusCode == 200 && data['success'] == true) {
+        return data;
+      }
+      throw Exception(data['error']?.toString() ?? 'Failed to fetch refund status.');
+    } finally {
+      if (shouldCloseClient) {
+        client.close();
+      }
+    }
+  }
+
 
 
 
@@ -465,8 +833,23 @@ class CashfreeService {
   }) async {
     init();
     _activeOrderId = orderId;
+    _lastErrorCode = null;
+    _lastErrorMessage = null;
     _onSuccess = onSuccess;
     _onFailure = onFailure;
+
+    if (testStartCheckoutHandler != null) {
+      await testStartCheckoutHandler!(
+        orderId: orderId,
+        paymentSessionId: paymentSessionId,
+        environment: environment,
+        paymentMethod: paymentMethod,
+        upiAppPackage: upiAppPackage,
+        onSuccess: onSuccess,
+        onFailure: onFailure,
+      );
+      return;
+    }
 
     try {
       final session = CFSessionBuilder()

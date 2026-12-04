@@ -524,6 +524,51 @@ class SupabaseService {
     }
   }
 
+  static String _mapRefundRowToTrackingStatus(Map<String, dynamic>? row, Map<String, dynamic> orderRow) {
+    if (row == null) {
+      final String payStatus = (orderRow['payment_status'] ?? '').toString().toLowerCase();
+      final String ordStatus = (orderRow['order_status'] ?? orderRow['status'] ?? '').toString().toLowerCase();
+      final String pm = (orderRow['payment_method'] ?? 'COD').toString().toUpperCase();
+      if (payStatus == 'refunded') return 'REFUND_SUCCESS';
+      if ((ordStatus == 'cancelled' || ordStatus == 'canceled') && pm != 'COD' && payStatus == 'pending') {
+        return 'REFUND_PENDING';
+      }
+      return '';
+    }
+    final String raw = (row['status'] ?? '').toString().toLowerCase().trim();
+    final String gw = (row['gateway_status'] ?? '').toString().toUpperCase().trim();
+    final String notes = (row['admin_notes'] ?? '').toString().toUpperCase();
+    if (raw == 'completed' || gw == 'SUCCESS') return 'REFUND_SUCCESS';
+    if (raw == 'failed' || gw == 'FAILED' || gw == 'CANCELLED' || notes.contains('[REFUND_FAILED]')) {
+      return 'REFUND_FAILED';
+    }
+    if (raw == 'processing' || gw == 'PENDING' || gw == 'ONHOLD') return 'REFUND_PROCESSING';
+    if (raw == 'pending' || raw == 'approved') return 'REFUND_PENDING';
+    if (raw == 'rejected') return 'REJECTED';
+    return 'REFUND_PENDING';
+  }
+
+  Future<Map<String, Map<String, dynamic>>> _fetchLatestRefundsByOrderIds(List<String> orderIds) async {
+    final Map<String, Map<String, dynamic>> out = {};
+    if (!isSupabaseAvailable || orderIds.isEmpty) return out;
+    try {
+      final rows = await client!
+          .from('refunds')
+          .select('order_id, status, gateway_status, admin_notes, transaction_reference, gateway_refund_id, refund_arn, refund_amount, created_at')
+          .inFilter('order_id', orderIds)
+          .order('created_at', ascending: false);
+      for (final r in (rows as List<dynamic>)) {
+        if (r is Map<String, dynamic>) {
+          final oid = r['order_id']?.toString() ?? '';
+          if (oid.isNotEmpty && !out.containsKey(oid)) {
+            out[oid] = r;
+          }
+        }
+      }
+    } catch (_) {}
+    return out;
+  }
+
   // -------------------------------------------------------------
   // Order Database Sync Methods
   // -------------------------------------------------------------
@@ -541,6 +586,12 @@ class SupabaseService {
             .select('*, order_items(*)')
             .eq('user_id', userId)
             .order('created_at', ascending: false);
+
+        final List<String> orderIds = (response as List<dynamic>)
+            .map((r) => r['id']?.toString() ?? '')
+            .where((id) => id.isNotEmpty)
+            .toList();
+        final refundMap = await _fetchLatestRefundsByOrderIds(orderIds);
 
         final List<Order> orders = [];
         for (var row in response) {
@@ -575,6 +626,7 @@ class SupabaseService {
             );
           }).toList();
 
+          final refRow = refundMap[row['id']?.toString() ?? ''];
           orders.add(Order(
             id: row['id'],
             date: DateTime.parse(row['created_at']),
@@ -585,6 +637,9 @@ class SupabaseService {
             paymentMethod: row['payment_method'] ?? 'COD',
             paymentStatus: row['payment_status'] ?? ((row['payment_method'] == 'ONLINE') ? 'paid' : 'pending'),
             deliveryAddress: row['delivery_address'] ?? '',
+            refundStatus: _mapRefundRowToTrackingStatus(refRow, row),
+            refundReference: (refRow?['transaction_reference'] ?? refRow?['refund_arn'] ?? refRow?['gateway_refund_id'] ?? '').toString(),
+            refundAmount: (refRow?['refund_amount'] as num?)?.toDouble() ?? 0.0,
           ));
         }
         if (!controller.isClosed) {
@@ -734,6 +789,12 @@ class SupabaseService {
             .select('*, order_items(*)')
             .order('created_at', ascending: false);
 
+        final List<String> orderIds = (response as List<dynamic>)
+            .map((r) => r['id']?.toString() ?? '')
+            .where((id) => id.isNotEmpty)
+            .toList();
+        final refundMap = await _fetchLatestRefundsByOrderIds(orderIds);
+
         final List<Order> orders = [];
         for (var row in response) {
           final rawItems = row['order_items'] as List<dynamic>? ?? [];
@@ -767,6 +828,7 @@ class SupabaseService {
             );
           }).toList();
 
+          final refRow = refundMap[row['id']?.toString() ?? ''];
           orders.add(Order(
             id: row['id'],
             date: DateTime.parse(row['created_at']),
@@ -777,6 +839,9 @@ class SupabaseService {
             paymentMethod: row['payment_method'] ?? 'COD',
             paymentStatus: row['payment_status'] ?? ((row['payment_method'] == 'ONLINE') ? 'paid' : 'pending'),
             deliveryAddress: row['delivery_address'] ?? '',
+            refundStatus: _mapRefundRowToTrackingStatus(refRow, row),
+            refundReference: (refRow?['transaction_reference'] ?? refRow?['refund_arn'] ?? refRow?['gateway_refund_id'] ?? '').toString(),
+            refundAmount: (refRow?['refund_amount'] as num?)?.toDouble() ?? 0.0,
           ));
         }
         if (!controller.isClosed) {

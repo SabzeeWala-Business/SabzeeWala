@@ -39,10 +39,10 @@ class _WalletScreenState extends State<WalletScreen> {
   }
 
   void _openPaymentModal(double amount) {
-    if (amount < 1) {
+    if (amount < 100) {
       ScaffoldMessenger.of(context).showSnackBar(
         const SnackBar(
-          content: Text("Please enter an amount of at least ₹1"),
+          content: Text("Minimum wallet recharge amount is ₹100"),
           backgroundColor: Colors.orange,
         ),
       );
@@ -735,7 +735,7 @@ class _WalletScreenState extends State<WalletScreen> {
                               keyboardType: TextInputType.number,
                               decoration: InputDecoration(
                                 prefixText: '₹ ',
-                                hintText: 'Enter amount to deposit (min ₹1)',
+                                hintText: 'Enter amount to deposit (min ₹100)',
                                 border: OutlineInputBorder(
                                   borderRadius: BorderRadius.circular(10),
                                   borderSide: BorderSide(color: Colors.grey.shade200),
@@ -784,10 +784,10 @@ class _WalletScreenState extends State<WalletScreen> {
                             ElevatedButton.icon(
                               onPressed: () {
                                 final double val = double.tryParse(_amountController.text) ?? 0.0;
-                                if (val < 1) {
+                                if (val < 100) {
                                   ScaffoldMessenger.of(context).showSnackBar(
                                     const SnackBar(
-                                      content: Text("Please enter a valid amount (minimum ₹1)"),
+                                      content: Text("Please enter a valid amount (minimum ₹100)"),
                                       backgroundColor: Colors.orange,
                                     ),
                                   );

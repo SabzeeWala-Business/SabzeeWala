@@ -446,12 +446,12 @@ class _HomeScreenState extends State<HomeScreen> with AutomaticKeepAliveClientMi
     final formKey = GlobalKey<FormState>();
     final appState = Provider.of<AppState>(context, listen: false);
 
-    final mobileController = TextEditingController(text: appState.userMobile ?? "9876543210");
+    final mobileController = TextEditingController(text: appState.userMobile ?? "");
     final flatController = TextEditingController();
     final areaController = TextEditingController();
     final landmarkController = TextEditingController();
-    final cityController = TextEditingController(text: "Darbhanga");
-    final pinController = TextEditingController(text: "846004");
+    final cityController = TextEditingController();
+    final pinController = TextEditingController();
     String selectedTag = 'Home';
 
     showModalBottomSheet(
@@ -563,6 +563,7 @@ class _HomeScreenState extends State<HomeScreen> with AutomaticKeepAliveClientMi
                               controller: cityController,
                               decoration: const InputDecoration(
                                 labelText: 'City',
+                                hintText: 'Enter your city',
                                 labelStyle: TextStyle(color: AppColors.textLight),
                                 border: OutlineInputBorder(),
                                 contentPadding: EdgeInsets.symmetric(horizontal: 12, vertical: 12),
@@ -577,6 +578,7 @@ class _HomeScreenState extends State<HomeScreen> with AutomaticKeepAliveClientMi
                               keyboardType: TextInputType.number,
                               decoration: const InputDecoration(
                                 labelText: 'Pincode',
+                                hintText: 'Enter pincode',
                                 labelStyle: TextStyle(color: AppColors.textLight),
                                 border: OutlineInputBorder(),
                                 contentPadding: EdgeInsets.symmetric(horizontal: 12, vertical: 12),
@@ -844,7 +846,9 @@ class _HomeScreenState extends State<HomeScreen> with AutomaticKeepAliveClientMi
                                                 child: Text(
                                                   appState.selectedAddress != null && appState.selectedAddress!.addressLine.isNotEmpty
                                                       ? appState.selectedAddress!.addressLine
-                                                      : appState.userCurrentLocation,
+                                                      : (appState.userCurrentLocation.isNotEmpty
+                                                          ? appState.userCurrentLocation
+                                                          : 'Select Delivery Location'),
                                                   maxLines: 1,
                                                   overflow: TextOverflow.ellipsis,
                                                   style: const TextStyle(
@@ -908,37 +912,45 @@ class _HomeScreenState extends State<HomeScreen> with AutomaticKeepAliveClientMi
                               ),
                             ),
                             const SizedBox(width: 12),
-                            Column(
-                              crossAxisAlignment: CrossAxisAlignment.start,
-                              children: [
-                                const Text(
-                                  'SabzeeWala',
-                                  style: TextStyle(
-                                    fontSize: 22,
-                                    fontWeight: FontWeight.w900,
-                                    color: Colors.white,
-                                    letterSpacing: 0.5,
+                            Expanded(
+                              child: Column(
+                                crossAxisAlignment: CrossAxisAlignment.start,
+                                children: [
+                                  const Text(
+                                    'SabzeeWala',
+                                    maxLines: 1,
+                                    overflow: TextOverflow.ellipsis,
+                                    style: TextStyle(
+                                      fontSize: 22,
+                                      fontWeight: FontWeight.w900,
+                                      color: Colors.white,
+                                      letterSpacing: 0.5,
+                                    ),
                                   ),
-                                ),
-                                Row(
-                                  children: [
-                                    const Text(
-                                      'Fresh groceries at your doorstep',
-                                      style: TextStyle(
-                                        color: Colors.white70,
-                                        fontSize: 11,
-                                        fontWeight: FontWeight.w500,
+                                  Row(
+                                    children: [
+                                      const Flexible(
+                                        child: Text(
+                                          'Fresh groceries at your doorstep',
+                                          maxLines: 1,
+                                          overflow: TextOverflow.ellipsis,
+                                          style: TextStyle(
+                                            color: Colors.white70,
+                                            fontSize: 11,
+                                            fontWeight: FontWeight.w500,
+                                          ),
+                                        ),
                                       ),
-                                    ),
-                                    const SizedBox(width: 4),
-                                    Icon(
-                                      Icons.eco,
-                                      color: Colors.green.shade200,
-                                      size: 10,
-                                    ),
-                                  ],
-                                ),
-                              ],
+                                      const SizedBox(width: 4),
+                                      Icon(
+                                        Icons.eco,
+                                        color: Colors.green.shade200,
+                                        size: 10,
+                                      ),
+                                    ],
+                                  ),
+                                ],
+                              ),
                             ),
                           ],
                         ),
@@ -2032,13 +2044,17 @@ class _HomeScreenState extends State<HomeScreen> with AutomaticKeepAliveClientMi
                     } else {
                       return CachedNetworkImage(
                         imageUrl: resolved,
+                        cacheKey: resolved,
                         width: 32,
                         height: 32,
                         fit: BoxFit.contain,
+                        memCacheWidth: 360,
                         color: bgColor,
                         colorBlendMode: BlendMode.multiply,
-                        fadeInDuration: const Duration(milliseconds: 50),
-                        fadeOutDuration: const Duration(milliseconds: 50),
+                        fadeInDuration: Duration.zero,
+                        fadeOutDuration: Duration.zero,
+                        placeholderFadeInDuration: Duration.zero,
+                        useOldImageOnUrlChange: true,
                         placeholder: (context, url) => Container(width: 32, height: 32, color: Colors.transparent),
                         errorWidget: (c, u, e) => const Icon(Icons.eco, size: 22),
                       );
@@ -2158,9 +2174,13 @@ class _HomeScreenState extends State<HomeScreen> with AutomaticKeepAliveClientMi
                   } else {
                     return CachedNetworkImage(
                       imageUrl: resolved,
+                      cacheKey: resolved,
                       fit: BoxFit.cover,
-                      fadeInDuration: const Duration(milliseconds: 50),
-                      fadeOutDuration: const Duration(milliseconds: 50),
+                      memCacheWidth: 360,
+                      fadeInDuration: Duration.zero,
+                      fadeOutDuration: Duration.zero,
+                      placeholderFadeInDuration: Duration.zero,
+                      useOldImageOnUrlChange: true,
                       placeholder: (context, url) => Container(color: const Color(0xFFE8F5E9)),
                       errorWidget: (c, u, e) => const Icon(Icons.eco, color: Color(0xFF2E7D32), size: 18),
                     );
@@ -2591,11 +2611,13 @@ class _FlippableCategoryCardState extends State<FlippableCategoryCard>
           } else {
             return CachedNetworkImage(
               imageUrl: resolved,
+              cacheKey: resolved,
               fit: BoxFit.cover,
-              maxWidthDiskCache: 144,
-              maxHeightDiskCache: 144,
-              fadeInDuration: const Duration(milliseconds: 50),
-              fadeOutDuration: const Duration(milliseconds: 50),
+              memCacheWidth: 360,
+              fadeInDuration: Duration.zero,
+              fadeOutDuration: Duration.zero,
+              placeholderFadeInDuration: Duration.zero,
+              useOldImageOnUrlChange: true,
               placeholder: (context, url) => Container(color: widget.bg.withOpacity(0.08)),
               errorWidget: (context, url, error) => Container(
                 color: widget.bg.withOpacity(0.2),

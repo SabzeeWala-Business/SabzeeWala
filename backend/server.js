@@ -6,6 +6,8 @@ const crypto = require('crypto');
 const path = require('path');
 const fs = require('fs');
 const admin = require('firebase-admin');
+const { initializeApp, getApps, getApp, cert } = require('firebase-admin/app');
+const { getMessaging } = require('firebase-admin/messaging');
 const { createClient } = require('@supabase/supabase-js');
 require('dotenv').config();
 
@@ -30,8 +32,9 @@ const SUPABASE_ANON_KEY =
   '';
 const supabase = createClient(SUPABASE_URL, SUPABASE_ANON_KEY);
 
-// Initialize Firebase Admin SDK for FCM
+// Initialize Firebase Admin SDK (v14 modular API) once and preserve existing connection
 let firebaseAdmin = null;
+let firebaseProjectId = null;
 const serviceAccountPath = path.join(__dirname, 'serviceAccountKey.json');
 let serviceAccount = null;
 
@@ -42,7 +45,7 @@ if (process.env.FIREBASE_SERVICE_ACCOUNT) {
     try {
       const decoded = Buffer.from(process.env.FIREBASE_SERVICE_ACCOUNT, 'base64').toString('utf8');
       serviceAccount = JSON.parse(decoded);
-    } catch (bErr) {
+    } catch (_bErr) {
       console.error('[FCM] Failed to parse FIREBASE_SERVICE_ACCOUNT env var:', err.message);
     }
   }
@@ -56,20 +59,24 @@ if (process.env.FIREBASE_SERVICE_ACCOUNT) {
 
 if (serviceAccount) {
   try {
-    const certCredential =
-      admin.credential && typeof admin.credential.cert === 'function'
-        ? admin.credential.cert(serviceAccount)
-        : require('firebase-admin/app').cert(serviceAccount);
-
-    firebaseAdmin = admin.initializeApp({
-      credential: certCredential,
-    });
-    console.log(`[FCM] Firebase Admin initialized for project: ${serviceAccount.project_id}`);
+    const existingApps = getApps();
+    firebaseAdmin = existingApps.length > 0
+      ? getApp()
+      : initializeApp({
+          credential: cert(serviceAccount),
+        });
+    firebaseProjectId = serviceAccount.project_id || firebaseAdmin.options?.projectId || 'sabzee-wala';
+    console.log(`[FCM] Firebase Admin initialized once for project: ${firebaseProjectId}`);
   } catch (err) {
     console.error('[FCM] Firebase Admin initialization error:', err.message);
   }
 } else {
   console.warn('[FCM] serviceAccountKey.json or FIREBASE_SERVICE_ACCOUNT not found. Push notifications will be unavailable.');
+}
+
+function getFcmMessaging() {
+  if (!firebaseAdmin) return null;
+  return getMessaging(firebaseAdmin);
 }
 
 const PORT = process.env.PORT || 5000;
@@ -346,22 +353,392 @@ const verifyToken = (req, res, next) => {
 };
 
 // ============================================================================
-// FIREBASE CLOUD MESSAGING (FCM) NOTIFICATION ENDPOINTS
+// FIREBASE CLOUD MESSAGING (FCM) NOTIFICATION HELPERS, SECURITY & ENDPOINTS
 // ============================================================================
+
+const MASTER_ADMIN_PHONES = ['9876543210', '9718805484', '7050057572', '9599989241'];
+const MASTER_ADMIN_EMAILS = ['syedafsehehsani@gmail.com', 'saehsani.dev@gmail.com', 'sabzeewala@gmail.com'];
+const FCM_MULTICAST_BATCH_SIZE = 500;
+const notifRateBuckets = new Map();
+const recentCampaignFingerprints = new Map();
+
+async function resolveActiveAdmin({ phone, email }) {
+  const digits = String(phone || '').replace(/\D/g, '');
+  const last10 = digits.length >= 10 ? digits.slice(-10) : digits;
+  const normEmail = String(email || '').trim().toLowerCase();
+
+  if (last10 && (MASTER_ADMIN_PHONES.includes(last10) || MASTER_ADMIN_PHONES.includes(digits))) {
+    return { id: last10, role: 'super_admin', identifier: last10 };
+  }
+  if (normEmail && MASTER_ADMIN_EMAILS.includes(normEmail)) {
+    return { id: normEmail, role: 'super_admin', identifier: normEmail };
+  }
+
+  try {
+    if (last10) {
+      const { data: byPhone } = await supabase
+        .from('admin_users')
+        .select('id, name, role, status, mobile, email')
+        .ilike('mobile', `%${last10}%`)
+        .eq('status', 'active')
+        .limit(1);
+      if (Array.isArray(byPhone) && byPhone.length > 0) {
+        return { ...byPhone[0], identifier: byPhone[0].mobile || last10 };
+      }
+    }
+    if (normEmail) {
+      const { data: byEmail } = await supabase
+        .from('admin_users')
+        .select('id, name, role, status, mobile, email')
+        .ilike('email', normEmail)
+        .eq('status', 'active')
+        .limit(1);
+      if (Array.isArray(byEmail) && byEmail.length > 0) {
+        return { ...byEmail[0], identifier: byEmail[0].email || normEmail };
+      }
+    }
+  } catch (err) {
+    console.warn('[Admin Auth] admin_users lookup warning:', err.message);
+  }
+  return null;
+}
+
+async function verifyAdminRequest(req, res, next) {
+  const authHeader = req.headers['authorization'] || '';
+  const token = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
+  if (!token) {
+    return res.status(401).json({ error: 'Unauthorized: Admin authentication token required.' });
+  }
+
+  // 1. Check backend-signed OTP/Admin JWT
+  try {
+    const decoded = jwt.verify(token, JWT_SECRET);
+    const adminRow = await resolveActiveAdmin({ phone: decoded.phone, email: decoded.email });
+    if (adminRow && String(decoded.role || '').toLowerCase() !== 'customer') {
+      req.adminUser = adminRow;
+      return next();
+    }
+    if (decoded && String(decoded.role || '').toLowerCase() === 'customer') {
+      return res.status(403).json({ error: 'Forbidden: Customer tokens cannot send admin notifications.' });
+    }
+  } catch (_) {
+    // Token might be a Supabase Auth JWT — verify below
+  }
+
+  // 2. Check Supabase Auth JWT (for email/password admin sign-ins)
+  try {
+    const { data, error } = await supabase.auth.getUser(token);
+    if (!error && data?.user) {
+      const adminRow = await resolveActiveAdmin({
+        email: data.user.email,
+        phone: data.user.phone,
+      });
+      if (adminRow) {
+        req.adminUser = adminRow;
+        return next();
+      }
+      return res.status(403).json({ error: 'Forbidden: Account does not have active admin permissions.' });
+    }
+  } catch (_) {}
+
+  return res.status(401).json({ error: 'Unauthorized: Invalid or expired admin session.' });
+}
+
+function notificationRateLimiter(req, res, next) {
+  const key = req.adminUser?.identifier || req.ip || 'anon';
+  const now = Date.now();
+  const windowMs = 60 * 1000;
+  const maxRequests = 25;
+
+  const history = (notifRateBuckets.get(key) || []).filter((ts) => now - ts < windowMs);
+  if (history.length >= maxRequests) {
+    return res.status(429).json({
+      error: 'Rate limit exceeded for notifications. Please wait a minute before sending more.',
+    });
+  }
+  history.push(now);
+  notifRateBuckets.set(key, history);
+  return next();
+}
+
+function checkDuplicateCampaign(fingerprint, { isTest = false, allowDuplicate = false } = {}) {
+  if (isTest || allowDuplicate) return false;
+  const now = Date.now();
+  const cooldownMs = 30 * 1000;
+  for (const [k, ts] of recentCampaignFingerprints.entries()) {
+    if (now - ts > cooldownMs) recentCampaignFingerprints.delete(k);
+  }
+  const prev = recentCampaignFingerprints.get(fingerprint);
+  if (prev && now - prev < cooldownMs) {
+    return true;
+  }
+  recentCampaignFingerprints.set(fingerprint, now);
+  return false;
+}
+
+function isValidHttpUrl(val) {
+  try {
+    const u = new URL(String(val));
+    return u.protocol === 'https:' || u.protocol === 'http:';
+  } catch {
+    return false;
+  }
+}
+
+function validateNotificationInput(payload = {}) {
+  const title = String(payload.title || '').trim();
+  const body = String(payload.body || '').trim();
+  const notificationType = String(payload.notificationType || payload.type || 'standard').trim() || 'standard';
+  const imageUrl = payload.imageUrl ? String(payload.imageUrl).trim() : '';
+  const actionUrl = payload.actionUrl ? String(payload.actionUrl).trim() : '';
+  const screen = String(payload.screen || 'home').trim() || 'home';
+
+  if (!title || !body) {
+    return { valid: false, error: 'Notification title and message body are required.' };
+  }
+  if (title.length > 150) {
+    return { valid: false, error: 'Notification title must be 150 characters or fewer.' };
+  }
+  if (body.length > 1000) {
+    return { valid: false, error: 'Notification message body must be 1000 characters or fewer.' };
+  }
+  if (imageUrl && !isValidHttpUrl(imageUrl)) {
+    return { valid: false, error: 'Notification image URL must start with http:// or https://.' };
+  }
+  if (actionUrl && !isValidHttpUrl(actionUrl) && !actionUrl.startsWith('/')) {
+    return { valid: false, error: 'Action link must be a valid URL (https://...) or app route (/...).' };
+  }
+
+  return {
+    valid: true,
+    clean: { title, body, notificationType, imageUrl, actionUrl, screen },
+  };
+}
+
+function stringifyFcmData(obj = {}) {
+  const out = {};
+  for (const [k, v] of Object.entries(obj)) {
+    if (v !== undefined && v !== null) {
+      out[String(k)] = String(v);
+    }
+  }
+  return out;
+}
+
+function buildFcmMessageParts({ title, body, notificationType, imageUrl, actionUrl, screen, campaignId, data = {} }) {
+  const cleanData = stringifyFcmData({
+    screen: screen || 'home',
+    notification_type: notificationType || 'standard',
+    click_action: 'FLUTTER_NOTIFICATION_CLICK',
+    ...(imageUrl ? { image_url: imageUrl } : {}),
+    ...(actionUrl ? { action_url: actionUrl } : {}),
+    ...(campaignId ? { campaign_id: campaignId } : {}),
+    ...data,
+  });
+
+  const androidNotification = {
+    channelId: 'sabzee_orders_channel',
+    sound: 'default',
+    priority: 'max',
+    ...(imageUrl ? { imageUrl } : {}),
+  };
+
+  const apnsConfig = {
+    payload: {
+      aps: {
+        sound: 'default',
+        ...(imageUrl ? { 'mutable-content': 1 } : {}),
+      },
+    },
+    ...(imageUrl ? { fcmOptions: { imageUrl } } : {}),
+  };
+
+  const webpushConfig = {
+    notification: {
+      title,
+      body,
+      ...(imageUrl ? { image: imageUrl } : {}),
+    },
+    ...(actionUrl && isValidHttpUrl(actionUrl) ? { fcmOptions: { link: actionUrl } } : {}),
+  };
+
+  return {
+    notification: {
+      title,
+      body,
+      ...(imageUrl ? { imageUrl } : {}),
+    },
+    data: cleanData,
+    android: {
+      priority: 'high',
+      notification: androidNotification,
+    },
+    apns: apnsConfig,
+    webpush: webpushConfig,
+  };
+}
+
+function isInvalidFcmTokenError(err) {
+  const code = String(err?.code || err?.errorInfo?.code || '').toLowerCase();
+  const msg = String(err?.message || '').toLowerCase();
+  return (
+    code.includes('registration-token-not-registered') ||
+    code.includes('invalid-registration-token') ||
+    code.includes('mismatched-credential') ||
+    msg.includes('requested entity was not found') ||
+    msg.includes('not a valid fcm registration token')
+  );
+}
+
+async function cleanInvalidFcmTokens(tokens = []) {
+  const uniqueInvalid = [...new Set(tokens.filter((t) => typeof t === 'string' && t.trim().length > 0))];
+  if (!uniqueInvalid.length) return 0;
+  try {
+    const { data, error } = await supabase
+      .from('users')
+      .update({ fcm_token: null })
+      .in('fcm_token', uniqueInvalid)
+      .select('id');
+    if (error) {
+      console.warn('[FCM Cleanup] Failed clearing stale tokens:', error.message);
+      return 0;
+    }
+    const clearedCount = Array.isArray(data) ? data.length : 0;
+    if (clearedCount > 0) {
+      console.log(`[FCM Cleanup] Removed ${clearedCount} expired/invalid device token(s) from users table.`);
+    }
+    return clearedCount;
+  } catch (err) {
+    console.warn('[FCM Cleanup] Exception:', err.message);
+    return 0;
+  }
+}
+
+async function dispatchFcmMulticastBatches({ messaging, tokens, messageParts }) {
+  const uniqueTokens = [...new Set((tokens || []).map((t) => String(t || '').trim()).filter((t) => t.length > 10))];
+  let successCount = 0;
+  let failureCount = 0;
+  const invalidTokens = [];
+  const failureSamples = [];
+
+  for (let i = 0; i < uniqueTokens.length; i += FCM_MULTICAST_BATCH_SIZE) {
+    const batch = uniqueTokens.slice(i, i + FCM_MULTICAST_BATCH_SIZE);
+    const response = await messaging.sendEachForMulticast({
+      tokens: batch,
+      ...messageParts,
+    });
+
+    successCount += response.successCount || 0;
+    failureCount += response.failureCount || 0;
+
+    if (Array.isArray(response.responses)) {
+      response.responses.forEach((resp, idx) => {
+        if (!resp.success && resp.error) {
+          if (isInvalidFcmTokenError(resp.error)) {
+            invalidTokens.push(batch[idx]);
+          }
+          if (failureSamples.length < 5) {
+            failureSamples.push({
+              code: resp.error.code || 'unknown',
+              message: resp.error.message || 'Send failed',
+            });
+          }
+        }
+      });
+    }
+  }
+
+  const invalidTokensCleaned = await cleanInvalidFcmTokens(invalidTokens);
+
+  return {
+    uniqueDeviceCount: uniqueTokens.length,
+    successCount,
+    failureCount,
+    invalidTokensCleaned,
+    failureSamples,
+  };
+}
+
+async function recordNotificationHistory({
+  title,
+  body,
+  type,
+  notificationType,
+  targetAudience,
+  userId,
+  imageUrl,
+  actionUrl,
+  screen,
+  intendedCount,
+  acceptedCount,
+  failedCount,
+  status,
+  sentBy,
+  campaignMeta,
+}) {
+  const extendedPayload = {
+    title,
+    body,
+    type: type || 'broadcast',
+    user_id: userId || null,
+    status: status || 'sent',
+    recipients_count: acceptedCount ?? intendedCount ?? 0,
+    notification_type: notificationType || 'standard',
+    target_audience: targetAudience || type || 'all',
+    image_url: imageUrl || null,
+    action_url: actionUrl || null,
+    screen: screen || 'home',
+    intended_count: intendedCount ?? 0,
+    accepted_count: acceptedCount ?? 0,
+    failed_count: failedCount ?? 0,
+    sent_by: sentBy || null,
+    campaign_meta: campaignMeta || {},
+  };
+
+  try {
+    const { data, error } = await supabase
+      .from('notifications')
+      .insert(extendedPayload)
+      .select()
+      .maybeSingle();
+
+    if (!error) return data;
+
+    // Fallback gracefully if Supabase notifications table has base columns only
+    const basePayload = {
+      title,
+      body,
+      type: type || 'broadcast',
+      user_id: userId || null,
+      status: status || `${acceptedCount ?? 0} accepted / ${failedCount ?? 0} failed`,
+      recipients_count: acceptedCount ?? intendedCount ?? 0,
+    };
+    const { data: fallbackData } = await supabase
+      .from('notifications')
+      .insert(basePayload)
+      .select()
+      .maybeSingle();
+    return fallbackData;
+  } catch (err) {
+    console.warn('[Notification History] Log warning:', err.message);
+    return null;
+  }
+}
 
 // 1. Get FCM Status and registered device count
 app.get('/api/notifications/status', async (_req, res) => {
   try {
-    const { count, error } = await supabase
-      .from('users')
-      .select('id', { count: 'exact', head: true })
-      .not('fcm_token', 'is', null);
+    const [{ count, error }, { count: totalUsers }] = await Promise.all([
+      supabase.from('users').select('id', { count: 'exact', head: true }).not('fcm_token', 'is', null),
+      supabase.from('users').select('id', { count: 'exact', head: true }),
+    ]);
 
     return res.json({
       ok: true,
-      firebaseReady: Boolean(firebaseAdmin),
-      projectId: firebaseAdmin ? 'sabzee-wala' : null,
+      firebaseReady: Boolean(getFcmMessaging()),
+      projectId: firebaseProjectId || (firebaseAdmin ? 'sabzee-wala' : null),
       registeredDeviceCount: count || 0,
+      totalUsersCount: totalUsers || 0,
       supabaseError: error ? error.message : null,
     });
   } catch (err) {
@@ -369,77 +746,169 @@ app.get('/api/notifications/status', async (_req, res) => {
   }
 });
 
-// 2. Broadcast push notification to ALL registered customer devices
-app.post('/api/notifications/broadcast', async (req, res) => {
-  if (!firebaseAdmin) {
-    return res.status(500).json({ error: 'Firebase Admin is not configured. Check serviceAccountKey.json.' });
+// 1b. Search customers and inspect FCM token availability (Admin only)
+app.get('/api/notifications/recipients', verifyAdminRequest, async (req, res) => {
+  try {
+    const q = String(req.query.q || '').trim();
+    let query = supabase
+      .from('users')
+      .select('id, full_name, mobile, email, fcm_token, last_active_time, device_model, android_version')
+      .order('last_active_time', { ascending: false, nullsFirst: false })
+      .limit(150);
+
+    if (q) {
+      const safe = q.replace(/[,()]/g, '');
+      query = query.or(`full_name.ilike.%${safe}%,mobile.ilike.%${safe}%,id.ilike.%${safe}%`);
+    }
+
+    const { data, error } = await query;
+    if (error) throw error;
+
+    const customers = (data || []).map((u) => ({
+      id: u.id,
+      full_name: u.full_name,
+      mobile: u.mobile,
+      email: u.email,
+      hasToken: typeof u.fcm_token === 'string' && u.fcm_token.trim().length > 10,
+      fcmTokenPreview: u.fcm_token ? `...${String(u.fcm_token).slice(-8)}` : null,
+      last_active_time: u.last_active_time,
+      device_model: u.device_model,
+    }));
+
+    return res.json({ success: true, customers });
+  } catch (err) {
+    return res.status(500).json({ error: err.message || 'Failed to fetch notification recipients.' });
+  }
+});
+
+// 1c. Notification campaign history & delivery reports (Admin only)
+app.get('/api/notifications/history', verifyAdminRequest, async (_req, res) => {
+  try {
+    const { data, error } = await supabase
+      .from('notifications')
+      .select('*')
+      .order('created_at', { ascending: false })
+      .limit(100);
+
+    if (error) throw error;
+    return res.json({ success: true, logs: data || [] });
+  } catch (err) {
+    return res.status(500).json({ error: err.message || 'Failed to load notification history.' });
+  }
+});
+
+// 2. Broadcast push notification to ALL registered eligible customer devices (batched 500/req)
+app.post('/api/notifications/broadcast', verifyAdminRequest, notificationRateLimiter, async (req, res) => {
+  const messaging = getFcmMessaging();
+  if (!messaging) {
+    return res.status(500).json({ error: 'Firebase Admin Messaging is not configured. Check serviceAccountKey.json.' });
   }
 
-  const { title, body, screen, data } = req.body;
-  if (!title || !body) {
-    return res.status(400).json({ error: 'Title and body are required for broadcast notification.' });
+  const validated = validateNotificationInput(req.body);
+  if (!validated.valid) {
+    return res.status(400).json({ error: validated.error });
+  }
+
+  const { title, body, notificationType, imageUrl, actionUrl, screen } = validated.clean;
+  const isTest = Boolean(req.body.isTest);
+  const allowDuplicate = Boolean(req.body.allowDuplicate);
+  const targetAudience = String(req.body.targetAudience || 'all');
+
+  const dupKey = `broadcast:${targetAudience}:${title}:${body}:${imageUrl}:${actionUrl}`;
+  if (checkDuplicateCampaign(dupKey, { isTest, allowDuplicate })) {
+    return res.status(409).json({
+      error: 'Duplicate broadcast prevented: this exact campaign was already sent within the last 30 seconds.',
+    });
   }
 
   try {
-    const { data: users, error } = await supabase
+    let query = supabase
       .from('users')
-      .select('id, fcm_token')
+      .select('id, fcm_token, last_active_time')
       .not('fcm_token', 'is', null);
 
+    if (targetAudience === 'recent_30d') {
+      const since = new Date(Date.now() - 30 * 24 * 60 * 60 * 1000).toISOString();
+      query = query.gte('last_active_time', since);
+    }
+
+    const { data: users, error } = await query;
     if (error) throw error;
 
     const tokens = (users || [])
       .map((u) => u.fcm_token)
       .filter((t) => typeof t === 'string' && t.trim().length > 10);
 
-    const uniqueTokens = [...new Set(tokens)];
-
-    if (uniqueTokens.length === 0) {
+    if (tokens.length === 0) {
       return res.status(404).json({
         success: false,
         message: 'No registered customer devices found with active FCM tokens.',
       });
     }
 
-    const payload = {
-      tokens: uniqueTokens,
-      notification: {
-        title,
-        body,
-      },
-      data: {
-        screen: screen || 'home',
-        click_action: 'FLUTTER_NOTIFICATION_CLICK',
-        ...(data || {}),
-      },
-      android: {
-        priority: 'high',
-        notification: {
-          channelId: 'sabzee_orders_channel',
-          sound: 'default',
-          priority: 'max',
-        },
-      },
-    };
+    const campaignId = `CMP_${Date.now()}`;
+    const messageParts = buildFcmMessageParts({
+      title,
+      body,
+      notificationType,
+      imageUrl,
+      actionUrl,
+      screen,
+      campaignId,
+      data: req.body.data,
+    });
 
-    const response = await admin.messaging().sendEachForMulticast(payload);
-    console.log(`[FCM Broadcast] Sent: ${response.successCount} succeeded, ${response.failureCount} failed out of ${uniqueTokens.length} devices.`);
+    const stats = await dispatchFcmMulticastBatches({
+      messaging,
+      tokens,
+      messageParts,
+    });
 
-    try {
-      await supabase.from('notifications').insert({
-        title,
-        body,
-        type: 'broadcast',
-        status: 'sent',
-        recipients_count: response.successCount,
-      });
-    } catch (_) {}
+    console.log(
+      `[FCM Broadcast] Accepted: ${stats.successCount}/${stats.uniqueDeviceCount}, Failed: ${stats.failureCount}, Cleaned: ${stats.invalidTokensCleaned}`
+    );
+
+    const statusLabel = stats.failureCount === 0
+      ? 'accepted'
+      : stats.successCount > 0
+        ? 'partial'
+        : 'failed';
+
+    await recordNotificationHistory({
+      title,
+      body,
+      type: 'broadcast',
+      notificationType,
+      targetAudience: targetAudience === 'recent_30d' ? 'Active Users (30d)' : 'All Customers',
+      imageUrl,
+      actionUrl,
+      screen,
+      intendedCount: stats.uniqueDeviceCount,
+      acceptedCount: stats.successCount,
+      failedCount: stats.failureCount,
+      status: statusLabel,
+      sentBy: req.adminUser?.identifier,
+      campaignMeta: {
+        campaignId,
+        rawTokenRows: tokens.length,
+        deduplicatedDevices: stats.uniqueDeviceCount,
+        invalidTokensCleaned: stats.invalidTokensCleaned,
+        failureSamples: stats.failureSamples,
+      },
+    });
 
     return res.json({
-      success: true,
-      totalTargeted: uniqueTokens.length,
-      successCount: response.successCount,
-      failureCount: response.failureCount,
+      success: stats.successCount > 0,
+      campaignId,
+      totalIntended: stats.uniqueDeviceCount,
+      totalTargeted: stats.uniqueDeviceCount,
+      successCount: stats.successCount,
+      acceptedCount: stats.successCount,
+      failureCount: stats.failureCount,
+      invalidTokensCleaned: stats.invalidTokensCleaned,
+      status: statusLabel,
+      deliveryNote: 'Firebase confirms acceptance by FCM servers; final device display depends on device connectivity.',
+      failureSamples: stats.failureSamples,
     });
   } catch (err) {
     console.error('[FCM Broadcast Error]:', err);
@@ -447,73 +916,229 @@ app.post('/api/notifications/broadcast', async (req, res) => {
   }
 });
 
-// 3. Send targeted notification to a single customer by Phone / User ID
-app.post('/api/notifications/send-to-user', async (req, res) => {
-  if (!firebaseAdmin) {
-    return res.status(500).json({ error: 'Firebase Admin is not configured. Check serviceAccountKey.json.' });
+// 2b. Send push notification to MULTIPLE selected customers (deduplicated + 500-token batching)
+app.post('/api/notifications/send-to-users', verifyAdminRequest, notificationRateLimiter, async (req, res) => {
+  const messaging = getFcmMessaging();
+  if (!messaging) {
+    return res.status(500).json({ error: 'Firebase Admin Messaging is not configured. Check serviceAccountKey.json.' });
   }
 
-  const { userId, phone, title, body, screen, data } = req.body;
-  const target = normalizePhone(phone || userId);
+  const userIds = Array.isArray(req.body.userIds) ? req.body.userIds.filter(Boolean) : [];
+  if (userIds.length === 0) {
+    return res.status(400).json({ error: 'Please select at least one customer recipient.' });
+  }
 
-  if (!target || !title || !body) {
-    return res.status(400).json({ error: 'Customer identifier (phone/userId), title, and body are required.' });
+  const validated = validateNotificationInput(req.body);
+  if (!validated.valid) {
+    return res.status(400).json({ error: validated.error });
+  }
+
+  const { title, body, notificationType, imageUrl, actionUrl, screen } = validated.clean;
+  const isTest = Boolean(req.body.isTest);
+  const allowDuplicate = Boolean(req.body.allowDuplicate);
+
+  const dupKey = `multi:${userIds.slice().sort().join(',')}:${title}:${body}:${imageUrl}:${actionUrl}`;
+  if (checkDuplicateCampaign(dupKey, { isTest, allowDuplicate })) {
+    return res.status(409).json({
+      error: 'Duplicate notification prevented: identical message sent to these recipients within the last 30 seconds.',
+    });
   }
 
   try {
-    const { data: user, error } = await supabase
-      .from('users')
-      .select('id, fcm_token, full_name')
-      .or(`id.eq.${target},mobile.eq.${target}`)
-      .maybeSingle();
+    const matchedUsers = [];
+    const missingTokenUsers = [];
 
-    if (error) throw error;
+    for (const id of userIds) {
+      const user = await findWalletUser(id);
+      if (user && typeof user.fcm_token === 'string' && user.fcm_token.trim().length > 10) {
+        matchedUsers.push(user);
+      } else {
+        missingTokenUsers.push(String(id));
+      }
+    }
 
-    if (!user || !user.fcm_token) {
+    const tokens = matchedUsers.map((u) => u.fcm_token);
+    if (tokens.length === 0) {
       return res.status(404).json({
         success: false,
-        message: `Customer (${target}) has not registered an FCM token yet. They must log in on the app at least once.`,
+        message: 'None of the selected customers have an active FCM device token registered yet.',
+        missingTokenUsers,
       });
     }
 
-    const message = {
-      token: user.fcm_token,
-      notification: {
-        title,
-        body,
-      },
-      data: {
-        screen: screen || 'home',
-        click_action: 'FLUTTER_NOTIFICATION_CLICK',
-        ...(data || {}),
-      },
-      android: {
-        priority: 'high',
-        notification: {
-          channelId: 'sabzee_orders_channel',
-          sound: 'default',
-        },
-      },
-    };
+    const campaignId = `CMP_${Date.now()}`;
+    const messageParts = buildFcmMessageParts({
+      title,
+      body,
+      notificationType,
+      imageUrl,
+      actionUrl,
+      screen,
+      campaignId,
+      data: { ...(req.body.data || {}), is_test: isTest ? 'true' : 'false' },
+    });
 
-    const messageId = await admin.messaging().send(message);
-    console.log(`[FCM Direct] Notification sent to ${target} (${messageId})`);
+    const stats = await dispatchFcmMulticastBatches({
+      messaging,
+      tokens,
+      messageParts,
+    });
 
-    try {
-      await supabase.from('notifications').insert({
-        title,
-        body,
-        type: 'direct',
-        status: 'sent',
-        user_id: target,
-      });
-    } catch (_) {}
+    const failedTotal = stats.failureCount + missingTokenUsers.length;
+    const statusLabel = stats.successCount > 0 && failedTotal === 0
+      ? 'accepted'
+      : stats.successCount > 0
+        ? 'partial'
+        : 'failed';
+
+    await recordNotificationHistory({
+      title: isTest ? `[TEST] ${title}` : title,
+      body,
+      type: isTest ? 'test' : 'selected_users',
+      notificationType,
+      targetAudience: `${userIds.length} Selected Customer(s)`,
+      userId: userIds.slice(0, 5).join(', '),
+      imageUrl,
+      actionUrl,
+      screen,
+      intendedCount: userIds.length,
+      acceptedCount: stats.successCount,
+      failedCount: failedTotal,
+      status: statusLabel,
+      sentBy: req.adminUser?.identifier,
+      campaignMeta: {
+        campaignId,
+        isTest,
+        missingTokenUsers,
+        uniqueDeviceCount: stats.uniqueDeviceCount,
+        invalidTokensCleaned: stats.invalidTokensCleaned,
+        failureSamples: stats.failureSamples,
+      },
+    });
 
     return res.json({
-      success: true,
-      messageId,
-      customerName: user.full_name,
+      success: stats.successCount > 0,
+      campaignId,
+      totalIntended: userIds.length,
+      uniqueDeviceCount: stats.uniqueDeviceCount,
+      successCount: stats.successCount,
+      acceptedCount: stats.successCount,
+      failureCount: failedTotal,
+      missingTokenCount: missingTokenUsers.length,
+      invalidTokensCleaned: stats.invalidTokensCleaned,
+      status: statusLabel,
+      deliveryNote: 'Firebase confirms acceptance by FCM servers; final device display depends on device connectivity.',
     });
+  } catch (err) {
+    console.error('[FCM Multi-User Error]:', err);
+    return res.status(500).json({ error: err.message || 'Failed to dispatch notifications.' });
+  }
+});
+
+// 3. Send targeted notification to a single customer by Phone / User ID
+app.post('/api/notifications/send-to-user', verifyAdminRequest, notificationRateLimiter, async (req, res) => {
+  const messaging = getFcmMessaging();
+  if (!messaging) {
+    return res.status(500).json({ error: 'Firebase Admin Messaging is not configured. Check serviceAccountKey.json.' });
+  }
+
+  const { userId, phone, isTest } = req.body;
+  const rawTarget = String(userId || phone || '').trim();
+  const validated = validateNotificationInput(req.body);
+
+  if (!rawTarget) {
+    return res.status(400).json({ error: 'Customer identifier (userId or phone) is required.' });
+  }
+  if (!validated.valid) {
+    return res.status(400).json({ error: validated.error });
+  }
+
+  const { title, body, notificationType, imageUrl, actionUrl, screen } = validated.clean;
+
+  try {
+    const user =
+      (await findWalletUser(rawTarget)) ||
+      (phone ? await findWalletUser(phone) : null);
+
+    if (!user || !user.fcm_token || String(user.fcm_token).trim().length <= 10) {
+      return res.status(404).json({
+        success: false,
+        message: `Customer (${rawTarget}) does not have an active FCM token registered yet. They must sign in on the app at least once.`,
+      });
+    }
+
+    const campaignId = `CMP_${Date.now()}`;
+    const messageParts = buildFcmMessageParts({
+      title,
+      body,
+      notificationType,
+      imageUrl,
+      actionUrl,
+      screen,
+      campaignId,
+      data: { ...(req.body.data || {}), is_test: isTest ? 'true' : 'false' },
+    });
+
+    const message = {
+      token: user.fcm_token,
+      ...messageParts,
+    };
+
+    try {
+      const messageId = await messaging.send(message);
+      console.log(`[FCM Direct] Notification accepted for ${user.id} (${messageId})`);
+
+      await recordNotificationHistory({
+        title: isTest ? `[TEST] ${title}` : title,
+        body,
+        type: isTest ? 'test' : 'direct',
+        notificationType,
+        targetAudience: user.full_name ? `${user.full_name} (${user.mobile || user.id})` : String(user.id),
+        userId: String(user.id),
+        imageUrl,
+        actionUrl,
+        screen,
+        intendedCount: 1,
+        acceptedCount: 1,
+        failedCount: 0,
+        status: 'accepted',
+        sentBy: req.adminUser?.identifier,
+        campaignMeta: { campaignId, messageId, isTest: Boolean(isTest) },
+      });
+
+      return res.json({
+        success: true,
+        campaignId,
+        messageId,
+        customerName: user.full_name || user.mobile || user.id,
+        acceptedCount: 1,
+        failureCount: 0,
+        deliveryNote: 'Accepted by Firebase Cloud Messaging for delivery.',
+      });
+    } catch (sendErr) {
+      let cleaned = 0;
+      if (isInvalidFcmTokenError(sendErr)) {
+        cleaned = await cleanInvalidFcmTokens([user.fcm_token]);
+      }
+      await recordNotificationHistory({
+        title: isTest ? `[TEST] ${title}` : title,
+        body,
+        type: isTest ? 'test' : 'direct',
+        notificationType,
+        targetAudience: user.full_name ? `${user.full_name} (${user.mobile || user.id})` : String(user.id),
+        userId: String(user.id),
+        imageUrl,
+        actionUrl,
+        screen,
+        intendedCount: 1,
+        acceptedCount: 0,
+        failedCount: 1,
+        status: 'failed',
+        sentBy: req.adminUser?.identifier,
+        campaignMeta: { campaignId, error: sendErr.message, invalidTokensCleaned: cleaned },
+      });
+      throw sendErr;
+    }
   } catch (err) {
     console.error('[FCM Direct Error]:', err);
     return res.status(500).json({ error: err.message || 'Failed to send direct notification.' });
@@ -521,9 +1146,10 @@ app.post('/api/notifications/send-to-user', async (req, res) => {
 });
 
 // 4. Send Order Status notification when order state changes in Admin Panel
-app.post('/api/notifications/order-status', async (req, res) => {
-  if (!firebaseAdmin) {
-    return res.status(500).json({ error: 'Firebase Admin is not configured. Check serviceAccountKey.json.' });
+app.post('/api/notifications/order-status', verifyAdminRequest, notificationRateLimiter, async (req, res) => {
+  const messaging = getFcmMessaging();
+  if (!messaging) {
+    return res.status(500).json({ error: 'Firebase Admin Messaging is not configured. Check serviceAccountKey.json.' });
   }
 
   const { orderId, userId, newStatus, riderName, riderPhone } = req.body;
@@ -570,12 +1196,7 @@ app.post('/api/notifications/order-status', async (req, res) => {
     }
 
     if (targetUser) {
-      const normalized = normalizePhone(targetUser);
-      const { data: user } = await supabase
-        .from('users')
-        .select('fcm_token')
-        .or(`id.eq.${normalized},mobile.eq.${normalized}`)
-        .maybeSingle();
+      const user = await findWalletUser(targetUser);
       fcmToken = user?.fcm_token;
     }
 
@@ -587,33 +1208,1742 @@ app.post('/api/notifications/order-status', async (req, res) => {
       });
     }
 
-    const message = {
-      token: fcmToken,
-      notification: {
-        title: alert.title,
-        body: alert.body,
-      },
+    const messageParts = buildFcmMessageParts({
+      title: alert.title,
+      body: alert.body,
+      notificationType: newStatus === 'out_for_delivery' || newStatus === 'delivered' ? 'delivery' : 'order',
+      screen: 'orders',
       data: {
-        screen: 'orders',
         orderId: String(orderId),
         status: String(newStatus),
       },
-      android: {
-        priority: 'high',
-        notification: {
-          channelId: 'sabzee_orders_channel',
-          sound: 'default',
-        },
-      },
-    };
+    });
 
-    const messageId = await admin.messaging().send(message);
-    console.log(`[FCM Order Alert] Sent status '${newStatus}' for order #${shortId} to ${targetUser}`);
+    try {
+      const messageId = await messaging.send({
+        token: fcmToken,
+        ...messageParts,
+      });
+      console.log(`[FCM Order Alert] Sent status '${newStatus}' for order #${shortId} to ${targetUser}`);
 
-    return res.json({ success: true, messageId, status: newStatus });
+      await recordNotificationHistory({
+        title: alert.title,
+        body: alert.body,
+        type: 'order_status',
+        notificationType: 'order',
+        targetAudience: `Order #${shortId}`,
+        userId: String(targetUser || ''),
+        screen: 'orders',
+        intendedCount: 1,
+        acceptedCount: 1,
+        failedCount: 0,
+        status: 'accepted',
+        sentBy: req.adminUser?.identifier,
+        campaignMeta: { orderId, newStatus, messageId },
+      });
+
+      return res.json({ success: true, messageId, status: newStatus });
+    } catch (sendErr) {
+      if (isInvalidFcmTokenError(sendErr)) {
+        await cleanInvalidFcmTokens([fcmToken]);
+      }
+      throw sendErr;
+    }
   } catch (err) {
     console.error('[FCM Order Alert Error]:', err);
     return res.status(500).json({ error: err.message });
+  }
+});
+
+// ============================================================================
+// ADMIN REVIEWS, REFUNDS & RETURNS MANAGEMENT APIS (RELATIONAL & ORDER-SYNCED)
+// ============================================================================
+
+const MODULE_ROLE_ACCESS = {
+  reviews: ['super_admin', 'admin', 'operations_manager', 'marketing_manager', 'support_agent'],
+  refunds: ['super_admin', 'admin', 'operations_manager', 'order_delivery_manager', 'support_agent'],
+  returns: ['super_admin', 'admin', 'operations_manager', 'order_delivery_manager', 'support_agent'],
+};
+
+function requireAdminModule(moduleKey) {
+  return (req, res, next) => {
+    const role = String(req.adminUser?.role || 'admin')
+      .toLowerCase()
+      .trim()
+      .replace(/[\s-]+/g, '_');
+    const allowed = MODULE_ROLE_ACCESS[moduleKey] || ['super_admin', 'admin'];
+    if (allowed.includes(role) || role === 'super_admin' || role === 'admin') {
+      return next();
+    }
+    return res.status(403).json({
+      error: `Forbidden: Role "${role}" does not have permission for "${moduleKey}".`,
+    });
+  };
+}
+
+function isMissingRelationError(err) {
+  const msg = String(err?.message || '').toLowerCase();
+  const code = String(err?.code || '');
+  return (
+    code === '42P01' ||
+    code === 'PGRST205' ||
+    msg.includes('does not exist') ||
+    msg.includes('schema cache') ||
+    msg.includes('could not find the table')
+  );
+}
+
+function computeOrderOriginalTotal(order, orderItems = []) {
+  const explicitTotal = Number(order?.total || 0);
+  if (explicitTotal > 0) return Number(explicitTotal.toFixed(2));
+  const itemsSum = (orderItems || []).reduce(
+    (sum, item) => sum + Number(item.price || 0) * Number(item.quantity || 0),
+    0
+  );
+  return Number((itemsSum + Number(order?.delivery_fee || 0)).toFixed(2));
+}
+
+function computeOrderFinancialRefundStats({ order, orderItems = [], allRefunds = [], walletRefundTxs = [] }) {
+  const originalOrderTotal = computeOrderOriginalTotal(order, orderItems);
+  const orderIdStr = String(order?.id || '');
+  const activeRefunds = (allRefunds || []).filter(
+    (r) => String(r.order_id) === orderIdStr && String(r.status).toLowerCase() !== 'rejected'
+  );
+  const completedRefunds = activeRefunds.filter((r) => String(r.status).toLowerCase() === 'completed');
+  const linkedWalletTxIds = new Set(activeRefunds.map((r) => r.wallet_transaction_id).filter(Boolean));
+
+  // Include historical standalone wallet_transactions (type='refund') tied to this order without double-counting
+  const legacyWalletRefunds = (walletRefundTxs || []).filter((tx) => {
+    if (linkedWalletTxIds.has(tx.id)) return false;
+    if (String(tx.order_id || '') === orderIdStr) return true;
+    return orderIdStr && String(tx.description || '').includes(orderIdStr);
+  });
+
+  const completedAmount = Number(
+    (
+      completedRefunds.reduce((s, r) => s + Number(r.refund_amount || 0), 0) +
+      legacyWalletRefunds.reduce((s, tx) => s + Number(tx.amount || 0), 0)
+    ).toFixed(2)
+  );
+  const pendingOrProcessingAmount = Number(
+    activeRefunds
+      .filter((r) => String(r.status).toLowerCase() !== 'completed')
+      .reduce((s, r) => s + Number(r.refund_amount || 0), 0)
+      .toFixed(2)
+  );
+  const committedTotal = Number((completedAmount + pendingOrProcessingAmount).toFixed(2));
+  const eligibleRefundable = Math.max(0, Number((originalOrderTotal - committedTotal).toFixed(2)));
+
+  return {
+    originalOrderTotal,
+    completedAmount,
+    pendingOrProcessingAmount,
+    committedTotal,
+    eligibleRefundable,
+  };
+}
+
+async function executeWalletRefundCredit({ userId, orderId, amount, refundId, reason }) {
+  const numericAmount = Number(amount);
+  if (!Number.isFinite(numericAmount) || numericAmount <= 0) {
+    throw new Error('Invalid wallet refund amount.');
+  }
+
+  // Idempotency guard: never credit the same refundId twice
+  const tag = `[${refundId}]`;
+  const { data: existingTx } = await supabase
+    .from('wallet_transactions')
+    .select('*')
+    .eq('type', 'refund')
+    .ilike('description', `%${tag}%`)
+    .limit(1);
+
+  if (Array.isArray(existingTx) && existingTx.length > 0) {
+    const userRow = await findWalletUser(userId);
+    return {
+      alreadyProcessed: true,
+      transaction: existingTx[0],
+      newBalance: Number(userRow?.wallet_balance || 0),
+    };
+  }
+
+  const user = await findWalletUser(userId);
+  if (!user) {
+    throw new Error(`Customer (${userId}) not found in users table.`);
+  }
+
+  const previousBalance = Number(user.wallet_balance || 0);
+  const nextBalance = Number((previousBalance + numericAmount).toFixed(2));
+
+  const { error: balErr } = await supabase
+    .from('users')
+    .update({ wallet_balance: nextBalance })
+    .eq('id', user.id);
+  if (balErr) throw new Error(`Failed to update wallet balance: ${balErr.message}`);
+
+  const description = `Refund ${tag} for Order #${orderId}${reason ? ` - ${reason}` : ''}`;
+  const { data: txRow, error: txErr } = await supabase
+    .from('wallet_transactions')
+    .insert({
+      user_id: user.id,
+      amount: numericAmount,
+      type: 'refund',
+      order_id: orderId,
+      description,
+      status: 'completed',
+    })
+    .select()
+    .maybeSingle();
+
+  if (txErr || !txRow) {
+    // Compensating rollback so wallet balance never drifts without a transaction audit record
+    await supabase.from('users').update({ wallet_balance: previousBalance }).eq('id', user.id);
+    throw new Error(`Failed to record refund wallet transaction: ${txErr?.message || 'Unknown error'}`);
+  }
+
+  // Best-effort FCM alert to customer
+  const messaging = getFcmMessaging();
+  if (messaging && user.fcm_token) {
+    try {
+      await messaging.send({
+        token: user.fcm_token,
+        notification: {
+          title: 'Refund Credited to Wallet 💸',
+          body: `₹${numericAmount.toFixed(0)} for Order #${orderId} has been credited to your SabzeeWala Wallet.`,
+        },
+        data: { screen: 'wallet', orderId: String(orderId), refundId: String(refundId) },
+        android: { priority: 'high', notification: { channelId: 'sabzee_orders_channel', sound: 'default' } },
+      });
+    } catch (fcmErr) {
+      if (isInvalidFcmTokenError(fcmErr)) {
+        await cleanInvalidFcmTokens([user.fcm_token]);
+      }
+    }
+  }
+
+  return { alreadyProcessed: false, transaction: txRow, newBalance: nextBalance };
+}
+
+// -------------------------------------------------------------
+// 1. Reviews Management Endpoints
+// -------------------------------------------------------------
+app.get('/api/admin/reviews', verifyAdminRequest, requireAdminModule('reviews'), async (req, res) => {
+  try {
+    const statusFilter = String(req.query.status || '').trim().toLowerCase();
+    const productFilter = String(req.query.productId || '').trim();
+    const ratingFilter = Number(req.query.rating || 0);
+    const search = String(req.query.q || '').trim().toLowerCase();
+
+    let query = supabase.from('reviews').select('*').order('created_at', { ascending: false }).limit(500);
+    if (statusFilter && statusFilter !== 'all') query = query.eq('status', statusFilter);
+    if (productFilter && productFilter !== 'all') query = query.eq('product_id', productFilter);
+    if (ratingFilter >= 1 && ratingFilter <= 5) query = query.eq('rating', ratingFilter);
+
+    const { data: reviewRows, error } = await query;
+    if (error) {
+      if (isMissingRelationError(error)) {
+        return res.json({
+          success: true,
+          tableMissing: true,
+          table: 'reviews',
+          reviews: [],
+          products: [],
+          message: 'Database table "reviews" does not exist yet. Run the schema SQL in Supabase SQL Editor.',
+        });
+      }
+      throw error;
+    }
+
+    const [{ data: prodRows }, { data: userRows }, { data: orderRows }] = await Promise.all([
+      supabase.from('products').select('id, name, image_url, status').order('name', { ascending: true }),
+      supabase.from('users').select('id, full_name, mobile'),
+      supabase.from('orders').select('id, order_number, total, created_at, order_status'),
+    ]);
+
+    const prodMap = new Map((prodRows || []).map((p) => [String(p.id), p]));
+    const userMap = new Map((userRows || []).map((u) => [String(u.id), u]));
+    const orderMap = new Map((orderRows || []).map((o) => [String(o.id), o]));
+
+    let enriched = (reviewRows || []).map((r) => {
+      const prod = prodMap.get(String(r.product_id || '')) || null;
+      const usr = userMap.get(String(r.user_id || '')) || null;
+      const ord = orderMap.get(String(r.order_id || '')) || null;
+      return {
+        ...r,
+        product_name: prod?.name || r.product_name || 'Unknown Product',
+        product_image: prod?.image_url || null,
+        customer_name: usr?.full_name || r.customer_name || 'Customer',
+        customer_phone: usr?.mobile || r.user_id || '—',
+        order_number: ord?.order_number || r.order_id || null,
+        order_total: ord?.total ?? null,
+        order_date: ord?.created_at || null,
+      };
+    });
+
+    if (search) {
+      enriched = enriched.filter(
+        (r) =>
+          String(r.product_name || '').toLowerCase().includes(search) ||
+          String(r.customer_name || '').toLowerCase().includes(search) ||
+          String(r.customer_phone || '').toLowerCase().includes(search) ||
+          String(r.comment || '').toLowerCase().includes(search) ||
+          String(r.order_id || '').toLowerCase().includes(search)
+      );
+    }
+
+    return res.json({
+      success: true,
+      tableMissing: false,
+      reviews: enriched,
+      products: prodRows || [],
+    });
+  } catch (err) {
+    console.error('[Admin Reviews GET Error]:', err);
+    return res.status(500).json({ error: err.message || 'Failed to load reviews.' });
+  }
+});
+
+app.patch('/api/admin/reviews/:id', verifyAdminRequest, requireAdminModule('reviews'), async (req, res) => {
+  try {
+    const { id } = req.params;
+    const nextStatus = String(req.body.status || '').toLowerCase().trim();
+    const moderationNote = String(req.body.moderationNote || '').trim();
+    if (!['pending', 'approved', 'rejected'].includes(nextStatus)) {
+      return res.status(400).json({ error: 'Invalid review status. Use pending, approved, or rejected.' });
+    }
+
+    const { data, error } = await supabase
+      .from('reviews')
+      .update({
+        status: nextStatus,
+        moderation_note: moderationNote || null,
+        moderated_by: req.adminUser?.identifier || 'admin',
+        moderated_at: new Date().toISOString(),
+        updated_at: new Date().toISOString(),
+      })
+      .eq('id', id)
+      .select()
+      .maybeSingle();
+
+    if (error) {
+      if (isMissingRelationError(error)) {
+        return res.status(503).json({ tableMissing: true, error: 'Database table "reviews" does not exist yet.' });
+      }
+      throw error;
+    }
+    if (!data) return res.status(404).json({ error: 'Review not found.' });
+    return res.json({ success: true, review: data });
+  } catch (err) {
+    return res.status(500).json({ error: err.message || 'Failed to update review.' });
+  }
+});
+
+app.delete('/api/admin/reviews/:id', verifyAdminRequest, requireAdminModule('reviews'), async (req, res) => {
+  try {
+    const { id } = req.params;
+    const { data, error } = await supabase.from('reviews').delete().eq('id', id).select('id').maybeSingle();
+    if (error) {
+      if (isMissingRelationError(error)) {
+        return res.status(503).json({ tableMissing: true, error: 'Database table "reviews" does not exist yet.' });
+      }
+      throw error;
+    }
+    if (!data) return res.status(404).json({ error: 'Review not found.' });
+    return res.json({ success: true, deletedId: data.id });
+  } catch (err) {
+    return res.status(500).json({ error: err.message || 'Failed to delete review.' });
+  }
+});
+
+// -------------------------------------------------------------
+// 2. Refunds Management Endpoints (Synced with Orders & Wallet)
+// -------------------------------------------------------------
+app.get('/api/admin/refunds', verifyAdminRequest, requireAdminModule('refunds'), async (_req, res) => {
+  try {
+    const [refRes, ordRes, itemsRes, usersRes, wtxRes] = await Promise.all([
+      supabase.from('refunds').select('*').order('created_at', { ascending: false }).limit(500),
+      supabase.from('orders').select('*').order('created_at', { ascending: false }).limit(500),
+      supabase.from('order_items').select('*'),
+      supabase.from('users').select('id, full_name, mobile, wallet_balance'),
+      supabase.from('wallet_transactions').select('*').eq('type', 'refund').order('created_at', { ascending: false }),
+    ]);
+
+    const tableMissing = Boolean(refRes.error && isMissingRelationError(refRes.error));
+    if (refRes.error && !tableMissing) throw refRes.error;
+    if (ordRes.error) throw ordRes.error;
+
+    const refundRows = tableMissing ? [] : refRes.data || [];
+    const orders = ordRes.data || [];
+    const itemsByOrder = new Map();
+    (itemsRes.data || []).forEach((it) => {
+      const k = String(it.order_id);
+      if (!itemsByOrder.has(k)) itemsByOrder.set(k, []);
+      itemsByOrder.get(k).push(it);
+    });
+    const userMap = new Map((usersRes.data || []).map((u) => [String(u.id), u]));
+    const orderMap = new Map(orders.map((o) => [String(o.id), o]));
+    const walletRefundTxs = wtxRes.data || [];
+
+    const orderSummaries = orders.map((o) => {
+      const oItems = itemsByOrder.get(String(o.id)) || [];
+      const stats = computeOrderFinancialRefundStats({
+        order: o,
+        orderItems: oItems,
+        allRefunds: refundRows,
+        walletRefundTxs,
+      });
+      const u = userMap.get(String(o.user_id)) || {};
+      return {
+        id: o.id,
+        order_number: o.order_number,
+        user_id: o.user_id,
+        customer_name: o.customer_name || u.full_name || 'Customer',
+        customer_phone: o.customer_phone || u.mobile || o.user_id,
+        payment_method: o.payment_method,
+        payment_status: o.payment_status,
+        order_status: o.order_status || o.status,
+        created_at: o.created_at,
+        ...stats,
+      };
+    });
+    const orderSummaryMap = new Map(orderSummaries.map((s) => [String(s.id), s]));
+
+    const linkedTxIds = new Set(refundRows.map((r) => r.wallet_transaction_id).filter(Boolean));
+    const standaloneWalletRefunds = walletRefundTxs
+      .filter((tx) => !linkedTxIds.has(tx.id))
+      .map((tx) => {
+        const u = userMap.get(String(tx.user_id)) || {};
+        const ord = tx.order_id ? orderMap.get(String(tx.order_id)) : null;
+        return {
+          id: `WTX_${tx.id}`,
+          source: 'wallet_transaction',
+          order_id: tx.order_id || '—',
+          order_number: ord?.order_number || tx.order_id || '—',
+          user_id: tx.user_id,
+          customer_name: u.full_name || 'Customer',
+          customer_phone: u.mobile || tx.user_id,
+          original_order_amount: ord ? computeOrderOriginalTotal(ord, itemsByOrder.get(String(ord.id))) : Number(tx.amount || 0),
+          refund_amount: Number(tx.amount || 0),
+          reason: tx.description || 'Historical Wallet Refund',
+          status: tx.status || 'completed',
+          mode: 'wallet',
+          payment_method: ord?.payment_method || 'WALLET',
+          transaction_reference: tx.id,
+          created_at: tx.created_at,
+        };
+      });
+
+    const enrichedRefunds = refundRows.map((r) => {
+      const ord = orderMap.get(String(r.order_id)) || {};
+      const usr = userMap.get(String(r.user_id)) || {};
+      const summary = orderSummaryMap.get(String(r.order_id));
+      return {
+        ...r,
+        source: 'refunds_table',
+        tracking_status: normalizeRefundTrackingStatus(r),
+        order_number: ord.order_number || r.order_id,
+        order_status: ord.order_status || ord.status,
+        payment_status: ord.payment_status,
+        payment_method: r.payment_method || ord.payment_method || '—',
+        customer_name: r.customer_name || ord.customer_name || usr.full_name || 'Customer',
+        customer_phone: r.customer_phone || ord.customer_phone || usr.mobile || r.user_id,
+        order_eligible_remaining: summary ? summary.eligibleRefundable : 0,
+      };
+    });
+
+    return res.json({
+      success: true,
+      tableMissing,
+      table: tableMissing ? 'refunds' : null,
+      refunds: enrichedRefunds,
+      walletRefunds: standaloneWalletRefunds,
+      orders: orderSummaries,
+    });
+  } catch (err) {
+    console.error('[Admin Refunds GET Error]:', err);
+    return res.status(500).json({ error: err.message || 'Failed to load refunds.' });
+  }
+});
+
+app.post('/api/admin/refunds', verifyAdminRequest, requireAdminModule('refunds'), async (req, res) => {
+  try {
+    const orderId = String(req.body.orderId || '').trim();
+    const refundAmount = Number(req.body.refundAmount);
+    const reason = String(req.body.reason || '').trim();
+    const mode = String(req.body.mode || 'wallet').toLowerCase().trim();
+    const transactionReference = String(req.body.transactionReference || '').trim();
+    const initialStatus = String(req.body.status || 'pending').toLowerCase().trim();
+
+    if (!orderId || !reason || !Number.isFinite(refundAmount) || refundAmount <= 0) {
+      return res.status(400).json({ error: 'orderId, positive refundAmount, and reason are required.' });
+    }
+    if (!['wallet', 'manual', 'gateway', 'upi', 'bank'].includes(mode)) {
+      return res.status(400).json({ error: 'Invalid refund mode.' });
+    }
+    if (initialStatus === 'completed') {
+      return res.status(400).json({
+        error: 'Refund requests cannot be created directly as completed without processing confirmation.',
+      });
+    }
+
+    const [{ data: order, error: ordErr }, { data: orderItems }, { data: existingRefunds, error: refErr }, { data: walletRefundTxs }] =
+      await Promise.all([
+        supabase.from('orders').select('*').eq('id', orderId).maybeSingle(),
+        supabase.from('order_items').select('*').eq('order_id', orderId),
+        supabase.from('refunds').select('*').eq('order_id', orderId),
+        supabase.from('wallet_transactions').select('*').eq('type', 'refund'),
+      ]);
+
+    if (refErr && isMissingRelationError(refErr)) {
+      return res.status(503).json({ tableMissing: true, error: 'Database table "refunds" does not exist yet.' });
+    }
+    if (ordErr) throw ordErr;
+    if (!order) return res.status(404).json({ error: `Order #${orderId} not found.` });
+
+    const stats = computeOrderFinancialRefundStats({
+      order,
+      orderItems: orderItems || [],
+      allRefunds: existingRefunds || [],
+      walletRefundTxs: walletRefundTxs || [],
+    });
+
+    if (refundAmount > stats.eligibleRefundable + 0.001) {
+      return res.status(400).json({
+        error: `Refund ₹${refundAmount} exceeds remaining eligible refundable amount (₹${stats.eligibleRefundable}) for Order #${orderId}.`,
+        eligibleRefundable: stats.eligibleRefundable,
+        originalOrderTotal: stats.originalOrderTotal,
+      });
+    }
+
+    // Prevent identical duplicate active pending refund
+    const duplicatePending = (existingRefunds || []).find(
+      (r) =>
+        ['pending', 'approved', 'processing'].includes(String(r.status).toLowerCase()) &&
+        Number(r.refund_amount) === refundAmount &&
+        String(r.reason || '').toLowerCase() === reason.toLowerCase()
+    );
+    if (duplicatePending) {
+      return res.status(409).json({ error: 'An identical active refund request already exists for this order.' });
+    }
+
+    const usr = await findWalletUser(order.user_id);
+    const id = `REF_${Date.now()}_${Math.floor(Math.random() * 1000)}`;
+    const { data: created, error: insErr } = await supabase
+      .from('refunds')
+      .insert({
+        id,
+        order_id: order.id,
+        return_id: req.body.returnId || null,
+        user_id: usr?.id || order.user_id,
+        customer_name: order.customer_name || usr?.full_name || 'Customer',
+        customer_phone: order.customer_phone || usr?.mobile || order.user_id,
+        original_order_amount: stats.originalOrderTotal,
+        refund_amount: Number(refundAmount.toFixed(2)),
+        reason,
+        status: initialStatus === 'approved' ? 'approved' : 'pending',
+        mode,
+        payment_method: order.payment_method || 'ONLINE',
+        transaction_reference: transactionReference || null,
+        admin_notes: req.body.adminNotes ? String(req.body.adminNotes).trim() : null,
+        processed_by: req.adminUser?.identifier || 'admin',
+      })
+      .select()
+      .maybeSingle();
+
+    if (insErr) throw insErr;
+    return res.status(201).json({ success: true, refund: created });
+  } catch (err) {
+    console.error('[Admin Refunds POST Error]:', err);
+    return res.status(500).json({ error: err.message || 'Failed to create refund request.' });
+  }
+});
+
+app.patch('/api/admin/refunds/:id', verifyAdminRequest, requireAdminModule('refunds'), async (req, res) => {
+  try {
+    const { id } = req.params;
+    const nextStatus = String(req.body.status || '').toLowerCase().trim();
+    const transactionReference = String(req.body.transactionReference || '').trim();
+    const adminNotes = String(req.body.adminNotes || '').trim();
+
+    if (!['pending', 'approved', 'processing', 'completed', 'failed', 'rejected'].includes(nextStatus)) {
+      return res.status(400).json({ error: 'Invalid refund status.' });
+    }
+
+    const { data: refund, error: fetchErr } = await supabase.from('refunds').select('*').eq('id', id).maybeSingle();
+    if (fetchErr && isMissingRelationError(fetchErr)) {
+      return res.status(503).json({ tableMissing: true, error: 'Database table "refunds" does not exist yet.' });
+    }
+    if (fetchErr) throw fetchErr;
+    if (!refund) return res.status(404).json({ error: 'Refund record not found.' });
+
+    if (String(refund.status).toLowerCase() === 'completed') {
+      return res.status(409).json({
+        error: 'Completed refunds are finalized financial records and cannot be reprocessed or altered.',
+      });
+    }
+
+    let walletTxId = refund.wallet_transaction_id || null;
+    let finalRef = transactionReference || refund.transaction_reference || null;
+    let gatewayRefundId = refund.gateway_refund_id || null;
+    let refundArn = refund.refund_arn || null;
+    let gatewayStatus = refund.gateway_status || null;
+    let completedAt = null;
+
+    if (nextStatus === 'completed') {
+      const [{ data: order }, { data: orderItems }, { data: allOrderRefunds }, { data: walletRefundTxs }] =
+        await Promise.all([
+          supabase.from('orders').select('*').eq('id', refund.order_id).maybeSingle(),
+          supabase.from('order_items').select('*').eq('order_id', refund.order_id),
+          supabase.from('refunds').select('*').eq('order_id', refund.order_id),
+          supabase.from('wallet_transactions').select('*').eq('type', 'refund'),
+        ]);
+
+      if (!order) return res.status(404).json({ error: `Associated order #${refund.order_id} not found.` });
+
+      // Check remaining eligible balance excluding THIS refund row
+      const otherRefunds = (allOrderRefunds || []).filter((r) => String(r.id) !== String(refund.id));
+      const stats = computeOrderFinancialRefundStats({
+        order,
+        orderItems: orderItems || [],
+        allRefunds: otherRefunds,
+        walletRefundTxs: walletRefundTxs || [],
+      });
+
+      if (Number(refund.refund_amount) > stats.eligibleRefundable + 0.001) {
+        return res.status(400).json({
+          error: `Cannot complete refund of ₹${refund.refund_amount}: only ₹${stats.eligibleRefundable} remains eligible on Order #${order.id}.`,
+        });
+      }
+
+      const modeLower = String(refund.mode || '').toLowerCase();
+      if (modeLower === 'wallet') {
+        const walletRes = await executeWalletRefundCredit({
+          userId: refund.user_id,
+          orderId: refund.order_id,
+          amount: refund.refund_amount,
+          refundId: refund.id,
+          reason: refund.reason,
+        });
+        walletTxId = walletRes.transaction?.id || null;
+        finalRef = finalRef || walletTxId || refund.id;
+        gatewayStatus = 'SUCCESS';
+      } else if (modeLower === 'gateway') {
+        // Strict rule: NEVER allow falsely marking a Cashfree gateway refund completed without gateway confirmation
+        const gwCheck = await fetchCashfreeGatewayRefundStatus({
+          orderId: refund.order_id,
+          refundId: refund.id,
+        });
+        if (gwCheck.outcome !== 'completed' && gwCheck.dbStatus !== 'completed') {
+          return res.status(400).json({
+            error: `Cashfree gateway has not confirmed REFUND_SUCCESS yet (current gateway status: ${gwCheck.gatewayStatus || gwCheck.trackingStatus}). Use Sync Gateway Status instead of manually forcing completion.`,
+          });
+        }
+        gatewayRefundId = gwCheck.cfRefundId || gatewayRefundId;
+        refundArn = gwCheck.refundArn || refundArn;
+        gatewayStatus = gwCheck.gatewayStatus || 'SUCCESS';
+        finalRef = gwCheck.refundArn || gwCheck.cfRefundId || finalRef || refund.id;
+      } else if (!finalRef) {
+        return res.status(400).json({
+          error: 'A verified gateway/UPI/bank transaction reference is required before marking a non-wallet refund completed.',
+        });
+      }
+
+      completedAt = new Date().toISOString();
+
+      // Synchronize order payment_status cleanly while preserving original order.total
+      const newCompletedTotal = Number((stats.completedAmount + Number(refund.refund_amount)).toFixed(2));
+      const nextPaymentStatus =
+        newCompletedTotal >= stats.originalOrderTotal - 0.01 ? 'refunded' : 'partially_refunded';
+      await supabase
+        .from('orders')
+        .update({ payment_status: nextPaymentStatus, updated_at: new Date().toISOString() })
+        .eq('id', order.id);
+    }
+
+    const nextAudit = appendRefundAuditEntry(refund.audit_trail, {
+      actor: req.adminUser?.identifier || 'admin',
+      fromStatus: normalizeRefundTrackingStatus(refund),
+      toStatus: nextStatus === 'completed' ? 'REFUND_SUCCESS' : nextStatus.toUpperCase(),
+      gatewayStatus: gatewayStatus || refund.gateway_status,
+      note: adminNotes || `Updated via Admin Refunds to ${nextStatus}`,
+    });
+
+    const updated = await safeUpdateRefund(id, {
+      status: nextStatus,
+      transaction_reference: finalRef,
+      gateway_refund_id: gatewayRefundId,
+      refund_arn: refundArn,
+      gateway_status: gatewayStatus,
+      wallet_transaction_id: walletTxId,
+      admin_notes: adminNotes || refund.admin_notes,
+      processed_by: req.adminUser?.identifier || 'admin',
+      completed_at: completedAt,
+      audit_trail: nextAudit,
+      updated_at: new Date().toISOString(),
+    });
+
+    return res.json({
+      success: true,
+      refund: { ...updated, tracking_status: normalizeRefundTrackingStatus(updated) },
+    });
+  } catch (err) {
+    console.error('[Admin Refunds PATCH Error]:', err);
+    return res.status(500).json({ error: err.message || 'Failed to update refund.' });
+  }
+});
+
+// Sync or initiate Cashfree Gateway refund from Admin Panel (verified against gateway)
+app.post('/api/admin/refunds/:id/sync-gateway', verifyAdminRequest, requireAdminModule('refunds'), async (req, res) => {
+  try {
+    const { id } = req.params;
+    const { data: refund, error: fetchErr } = await supabase.from('refunds').select('*').eq('id', id).maybeSingle();
+    if (fetchErr) throw fetchErr;
+    if (!refund) return res.status(404).json({ error: 'Refund record not found.' });
+
+    if (String(refund.mode).toLowerCase() !== 'gateway') {
+      return res.status(400).json({ error: 'Gateway sync applies only to Cashfree gateway refunds.' });
+    }
+    if (String(refund.status).toLowerCase() === 'completed') {
+      return res.json({
+        success: true,
+        refund: { ...refund, tracking_status: normalizeRefundTrackingStatus(refund) },
+      });
+    }
+
+    const synced = await syncOrInitiateExistingGatewayRefund({
+      refundRow: refund,
+      actor: req.adminUser?.identifier || 'admin',
+      allowInitiate: ['pending', 'approved', 'failed', 'rejected'].includes(String(refund.status).toLowerCase()),
+    });
+    return res.json({ success: true, refund: synced });
+  } catch (err) {
+    console.error('[Admin Refund Gateway Sync Error]:', err);
+    return res.status(500).json({ error: err.message || 'Failed to sync Cashfree refund status.' });
+  }
+});
+
+// -------------------------------------------------------------
+// 3. Returns Management Endpoints (Synced with Order Items & Stock)
+// -------------------------------------------------------------
+app.get('/api/admin/returns', verifyAdminRequest, requireAdminModule('returns'), async (_req, res) => {
+  try {
+    const [retRes, ordRes, itemsRes, prodRes, usersRes, refRes, wtxRes] = await Promise.all([
+      supabase.from('returns').select('*').order('created_at', { ascending: false }).limit(500),
+      supabase.from('orders').select('*').order('created_at', { ascending: false }).limit(500),
+      supabase.from('order_items').select('*'),
+      supabase.from('products').select('id, name, image_url'),
+      supabase.from('users').select('id, full_name, mobile'),
+      supabase.from('refunds').select('*'),
+      supabase.from('wallet_transactions').select('*').eq('type', 'refund'),
+    ]);
+
+    const tableMissing = Boolean(retRes.error && isMissingRelationError(retRes.error));
+    if (retRes.error && !tableMissing) throw retRes.error;
+    if (ordRes.error) throw ordRes.error;
+
+    const returnRows = tableMissing ? [] : retRes.data || [];
+    const orders = ordRes.data || [];
+    const orderItems = itemsRes.data || [];
+    const prodMap = new Map((prodRes.data || []).map((p) => [String(p.id), p]));
+    const userMap = new Map((usersRes.data || []).map((u) => [String(u.id), u]));
+    const orderMap = new Map(orders.map((o) => [String(o.id), o]));
+    const itemMap = new Map(orderItems.map((it) => [String(it.id), it]));
+
+    const returnedByItem = new Map();
+    returnRows
+      .filter((r) => String(r.status).toLowerCase() !== 'rejected' && r.order_item_id)
+      .forEach((r) => {
+        const k = String(r.order_item_id);
+        returnedByItem.set(k, (returnedByItem.get(k) || 0) + Number(r.returned_quantity || 0));
+      });
+
+    const itemsByOrder = new Map();
+    orderItems.forEach((it) => {
+      const k = String(it.order_id);
+      const prod = prodMap.get(String(it.product_id || '')) || {};
+      const purchasedQty = Number(it.quantity || 0);
+      const alreadyReturned = returnedByItem.get(String(it.id)) || 0;
+      if (!itemsByOrder.has(k)) itemsByOrder.set(k, []);
+      itemsByOrder.get(k).push({
+        ...it,
+        product_image: prod.image_url || null,
+        purchased_quantity: purchasedQty,
+        already_returned_quantity: alreadyReturned,
+        remaining_returnable_quantity: Math.max(0, purchasedQty - alreadyReturned),
+      });
+    });
+
+    const enrichedReturns = returnRows.map((r) => {
+      const ord = orderMap.get(String(r.order_id)) || {};
+      const it = itemMap.get(String(r.order_item_id || '')) || {};
+      const prod = prodMap.get(String(r.product_id || it.product_id || '')) || {};
+      const usr = userMap.get(String(r.user_id)) || {};
+      return {
+        ...r,
+        order_number: ord.order_number || r.order_id,
+        order_status: ord.order_status || ord.status,
+        order_total: ord.total,
+        product_name: r.product_name || it.product_name || prod.name || 'Product',
+        product_image: r.product_image || prod.image_url || null,
+        customer_name: r.customer_name || ord.customer_name || usr.full_name || 'Customer',
+        customer_phone: r.customer_phone || ord.customer_phone || usr.mobile || r.user_id,
+      };
+    });
+
+    const refundRows = refRes.error ? [] : refRes.data || [];
+    const walletRefundTxs = wtxRes.error ? [] : wtxRes.data || [];
+    const ordersWithItems = orders.map((o) => {
+      const oItems = itemsByOrder.get(String(o.id)) || [];
+      const u = userMap.get(String(o.user_id)) || {};
+      const fin = computeOrderFinancialRefundStats({
+        order: o,
+        orderItems: oItems,
+        allRefunds: refundRows,
+        walletRefundTxs,
+      });
+      return {
+        id: o.id,
+        order_number: o.order_number,
+        user_id: o.user_id,
+        customer_name: o.customer_name || u.full_name || 'Customer',
+        customer_phone: o.customer_phone || u.mobile || o.user_id,
+        order_status: o.order_status || o.status,
+        payment_method: o.payment_method,
+        created_at: o.created_at,
+        eligibleRefundable: fin.eligibleRefundable,
+        items: oItems,
+      };
+    });
+
+    return res.json({
+      success: true,
+      tableMissing,
+      table: tableMissing ? 'returns' : null,
+      returns: enrichedReturns,
+      orders: ordersWithItems,
+    });
+  } catch (err) {
+    console.error('[Admin Returns GET Error]:', err);
+    return res.status(500).json({ error: err.message || 'Failed to load returns.' });
+  }
+});
+
+app.post('/api/admin/returns', verifyAdminRequest, requireAdminModule('returns'), async (req, res) => {
+  try {
+    const orderId = String(req.body.orderId || '').trim();
+    const orderItemId = String(req.body.orderItemId || '').trim();
+    const returnedQuantity = Math.floor(Number(req.body.returnedQuantity));
+    const reason = String(req.body.reason || '').trim();
+    const createRefund = Boolean(req.body.createRefund);
+
+    if (!orderId || !orderItemId || !reason || !Number.isFinite(returnedQuantity) || returnedQuantity <= 0) {
+      return res.status(400).json({
+        error: 'orderId, orderItemId, positive integer returnedQuantity, and reason are required.',
+      });
+    }
+
+    const [{ data: order }, { data: item }, { data: existingReturns, error: retErr }] = await Promise.all([
+      supabase.from('orders').select('*').eq('id', orderId).maybeSingle(),
+      supabase.from('order_items').select('*').eq('id', orderItemId).eq('order_id', orderId).maybeSingle(),
+      supabase.from('returns').select('*').eq('order_item_id', orderItemId),
+    ]);
+
+    if (retErr && isMissingRelationError(retErr)) {
+      return res.status(503).json({ tableMissing: true, error: 'Database table "returns" does not exist yet.' });
+    }
+    if (!order) return res.status(404).json({ error: `Order #${orderId} not found.` });
+    if (!item) return res.status(404).json({ error: 'Selected order item does not belong to this order.' });
+
+    const purchasedQuantity = Number(item.quantity || 0);
+    const alreadyReturned = (existingReturns || [])
+      .filter((r) => String(r.status).toLowerCase() !== 'rejected')
+      .reduce((s, r) => s + Number(r.returned_quantity || 0), 0);
+    const remainingQty = Math.max(0, purchasedQuantity - alreadyReturned);
+
+    if (returnedQuantity > remainingQty) {
+      return res.status(400).json({
+        error: `Cannot return ${returnedQuantity} unit(s) of "${item.product_name}": only ${remainingQty} of ${purchasedQuantity} purchased unit(s) remain eligible.`,
+        remainingReturnableQuantity: remainingQty,
+      });
+    }
+
+    const { data: prod } = item.product_id
+      ? await supabase.from('products').select('name, image_url').eq('id', item.product_id).maybeSingle()
+      : { data: null };
+    const usr = await findWalletUser(order.user_id);
+
+    const unitPrice = Number(item.price || 0);
+    const computedReturnValue = Number((unitPrice * returnedQuantity).toFixed(2));
+    const returnId = `RET_${Date.now()}_${Math.floor(Math.random() * 1000)}`;
+
+    let linkedRefundId = null;
+    if (createRefund && computedReturnValue > 0) {
+      const [{ data: ordItems }, { data: allRefs }, { data: wtx }] = await Promise.all([
+        supabase.from('order_items').select('*').eq('order_id', orderId),
+        supabase.from('refunds').select('*').eq('order_id', orderId),
+        supabase.from('wallet_transactions').select('*').eq('type', 'refund'),
+      ]);
+      const fin = computeOrderFinancialRefundStats({
+        order,
+        orderItems: ordItems || [],
+        allRefunds: allRefs || [],
+        walletRefundTxs: wtx || [],
+      });
+      const cappedAmount = Math.min(computedReturnValue, fin.eligibleRefundable);
+      if (cappedAmount > 0) {
+        const refId = `REF_${Date.now()}_${Math.floor(Math.random() * 1000)}`;
+        const { data: refRow, error: refCreateErr } = await supabase
+          .from('refunds')
+          .insert({
+            id: refId,
+            order_id: order.id,
+            return_id: returnId,
+            user_id: usr?.id || order.user_id,
+            customer_name: order.customer_name || usr?.full_name || 'Customer',
+            customer_phone: order.customer_phone || usr?.mobile || order.user_id,
+            original_order_amount: fin.originalOrderTotal,
+            refund_amount: cappedAmount,
+            reason: `Return (${returnedQuantity}x ${item.product_name}): ${reason}`,
+            status: 'pending',
+            mode: 'wallet',
+            payment_method: order.payment_method || 'ONLINE',
+            processed_by: req.adminUser?.identifier || 'admin',
+          })
+          .select('id')
+          .maybeSingle();
+        if (!refCreateErr && refRow) linkedRefundId = refRow.id;
+      }
+    }
+
+    const { data: createdReturn, error: insErr } = await supabase
+      .from('returns')
+      .insert({
+        id: returnId,
+        order_id: order.id,
+        order_item_id: item.id,
+        product_id: item.product_id || null,
+        variant_id: item.variant_id || null,
+        user_id: usr?.id || order.user_id,
+        customer_name: order.customer_name || usr?.full_name || 'Customer',
+        customer_phone: order.customer_phone || usr?.mobile || order.user_id,
+        product_name: item.product_name || prod?.name || 'Product',
+        product_image: prod?.image_url || null,
+        unit_price: unitPrice,
+        purchased_quantity: purchasedQuantity,
+        returned_quantity: returnedQuantity,
+        refund_amount: computedReturnValue,
+        reason,
+        status: 'requested',
+        restocked: false,
+        refund_id: linkedRefundId,
+        admin_notes: req.body.adminNotes ? String(req.body.adminNotes).trim() : null,
+        processed_by: req.adminUser?.identifier || 'admin',
+      })
+      .select()
+      .maybeSingle();
+
+    if (insErr) throw insErr;
+    return res.status(201).json({ success: true, returnRecord: createdReturn, linkedRefundId });
+  } catch (err) {
+    console.error('[Admin Returns POST Error]:', err);
+    return res.status(500).json({ error: err.message || 'Failed to create return request.' });
+  }
+});
+
+app.patch('/api/admin/returns/:id', verifyAdminRequest, requireAdminModule('returns'), async (req, res) => {
+  try {
+    const { id } = req.params;
+    const nextStatus = String(req.body.status || '').toLowerCase().trim();
+    const adminNotes = String(req.body.adminNotes || '').trim();
+    const shouldRestock = nextStatus === 'restocked' || Boolean(req.body.restockInventory);
+
+    const allowedStatuses = ['requested', 'approved', 'pickup_scheduled', 'picked_up', 'completed', 'restocked', 'rejected'];
+    if (!allowedStatuses.includes(nextStatus)) {
+      return res.status(400).json({ error: 'Invalid return status.' });
+    }
+
+    const { data: ret, error: fetchErr } = await supabase.from('returns').select('*').eq('id', id).maybeSingle();
+    if (fetchErr && isMissingRelationError(fetchErr)) {
+      return res.status(503).json({ tableMissing: true, error: 'Database table "returns" does not exist yet.' });
+    }
+    if (fetchErr) throw fetchErr;
+    if (!ret) return res.status(404).json({ error: 'Return request not found.' });
+
+    let restockedFlag = Boolean(ret.restocked);
+    if (shouldRestock && !restockedFlag && nextStatus !== 'rejected') {
+      if (ret.variant_id) {
+        const { data: variant } = await supabase
+          .from('product_variants')
+          .select('id, product_id, stock_total')
+          .eq('id', ret.variant_id)
+          .maybeSingle();
+        if (variant) {
+          const nextStock = Math.max(0, Number(variant.stock_total || 0) + Number(ret.returned_quantity || 0));
+          await supabase.from('product_variants').update({ stock_total: nextStock }).eq('id', variant.id);
+          if (variant.product_id && nextStock > 0) {
+            await supabase.from('products').update({ status: 'active' }).eq('id', variant.product_id);
+          }
+        }
+      }
+      restockedFlag = true;
+    }
+
+    const completedAt =
+      nextStatus === 'completed' || nextStatus === 'restocked' ? ret.completed_at || new Date().toISOString() : ret.completed_at;
+
+    const { data: updated, error: updErr } = await supabase
+      .from('returns')
+      .update({
+        status: nextStatus,
+        restocked: restockedFlag,
+        admin_notes: adminNotes || ret.admin_notes,
+        processed_by: req.adminUser?.identifier || 'admin',
+        completed_at: completedAt,
+        updated_at: new Date().toISOString(),
+      })
+      .eq('id', id)
+      .select()
+      .maybeSingle();
+
+    if (updErr) throw updErr;
+
+    // Sync order_status to 'returned' ONLY if all purchased units of the order are now returned/completed
+    if (nextStatus === 'completed' || nextStatus === 'restocked') {
+      const [{ data: orderItems }, { data: allOrderReturns }] = await Promise.all([
+        supabase.from('order_items').select('id, quantity').eq('order_id', ret.order_id),
+        supabase.from('returns').select('status, returned_quantity').eq('order_id', ret.order_id),
+      ]);
+      const totalPurchased = (orderItems || []).reduce((s, it) => s + Number(it.quantity || 0), 0);
+      const totalCompletedReturned = (allOrderReturns || [])
+        .filter((r) => ['completed', 'restocked'].includes(String(r.status).toLowerCase()))
+        .reduce((s, r) => s + Number(r.returned_quantity || 0), 0);
+      if (totalPurchased > 0 && totalCompletedReturned >= totalPurchased) {
+        await supabase
+          .from('orders')
+          .update({ order_status: 'returned', updated_at: new Date().toISOString() })
+          .eq('id', ret.order_id);
+      }
+    }
+
+    return res.json({ success: true, returnRecord: updated });
+  } catch (err) {
+    console.error('[Admin Returns PATCH Error]:', err);
+    return res.status(500).json({ error: err.message || 'Failed to update return request.' });
+  }
+});
+
+// ============================================================================
+// 4. 10-MINUTE ORDER CANCELLATION WINDOW & ORIGINAL-SOURCE GATEWAY REFUNDS
+// ============================================================================
+
+const CANCELLATION_WINDOW_MS = 10 * 60 * 1000;
+const inFlightOrderCancellations = new Set();
+
+function isOrderCancelledStatus(order) {
+  const s1 = String(order?.order_status || '').toLowerCase();
+  const s2 = String(order?.status || '').toLowerCase();
+  return s1 === 'cancelled' || s1 === 'canceled' || s2 === 'cancelled' || s2 === 'canceled';
+}
+
+function normalizeRefundTrackingStatus(refundRow) {
+  if (!refundRow) return 'NONE';
+  const raw = String(refundRow.status || '').toLowerCase().trim();
+  const gw = String(refundRow.gateway_status || '').toUpperCase().trim();
+  const notes = String(refundRow.admin_notes || '').toUpperCase();
+
+  if (raw === 'completed' || gw === 'SUCCESS') return 'REFUND_SUCCESS';
+  if (raw === 'failed' || gw === 'FAILED' || gw === 'CANCELLED' || notes.includes('[REFUND_FAILED]')) {
+    return 'REFUND_FAILED';
+  }
+  if (raw === 'processing' || gw === 'PENDING' || gw === 'ONHOLD') return 'REFUND_PROCESSING';
+  if (raw === 'pending' || raw === 'approved') return 'REFUND_PENDING';
+  if (raw === 'rejected') return 'REJECTED';
+  return 'REFUND_PENDING';
+}
+
+function appendRefundAuditEntry(existingTrail, entry) {
+  const list = Array.isArray(existingTrail) ? existingTrail.slice(-25) : [];
+  list.push({
+    at: new Date().toISOString(),
+    ...entry,
+  });
+  return list;
+}
+
+async function safeUpdateOrderRecord(orderId, fields) {
+  const { data, error } = await supabase
+    .from('orders')
+    .update(fields)
+    .eq('id', orderId)
+    .select()
+    .maybeSingle();
+  if (!error) return data;
+
+  if (/column|schema cache|PGRST204/i.test(error.message || '')) {
+    const { cancelled_at, cancellation_reason, ...baseFields } = fields;
+    const retry = await supabase
+      .from('orders')
+      .update(baseFields)
+      .eq('id', orderId)
+      .select()
+      .maybeSingle();
+    if (retry.error) throw retry.error;
+    return retry.data;
+  }
+  throw error;
+}
+
+async function safeInsertRefundRecord(payload) {
+  const { data, error } = await supabase.from('refunds').insert(payload).select().maybeSingle();
+  if (!error) return data;
+
+  const isCheckErr = String(error.code) === '23514' || /check constraint/i.test(error.message || '');
+  const isMissingCol = /column|schema cache|PGRST204/i.test(error.message || '');
+  if (isCheckErr || isMissingCol) {
+    const { gateway_refund_id, refund_arn, gateway_status, audit_trail, ...base } = payload;
+    const cleanPayload = isMissingCol ? base : { ...payload };
+    if (String(cleanPayload.status) === 'failed') {
+      cleanPayload.status = 'rejected';
+      cleanPayload.admin_notes = `${cleanPayload.admin_notes || ''} [REFUND_FAILED]`.trim();
+    }
+    const retry = await supabase.from('refunds').insert(cleanPayload).select().maybeSingle();
+    if (retry.error) throw retry.error;
+    return retry.data;
+  }
+  throw error;
+}
+
+async function safeUpdateRefund(refundId, fields) {
+  const { data, error } = await supabase
+    .from('refunds')
+    .update(fields)
+    .eq('id', refundId)
+    .select()
+    .maybeSingle();
+  if (!error) return data;
+
+  const isCheckErr = String(error.code) === '23514' || /check constraint/i.test(error.message || '');
+  const isMissingCol = /column|schema cache|PGRST204/i.test(error.message || '');
+  if (isCheckErr || isMissingCol) {
+    const { gateway_refund_id, refund_arn, gateway_status, audit_trail, ...base } = fields;
+    const cleanFields = isMissingCol ? base : { ...fields };
+    if (String(cleanFields.status) === 'failed') {
+      cleanFields.status = 'rejected';
+      cleanFields.admin_notes = `${cleanFields.admin_notes || ''} [REFUND_FAILED]`.trim();
+    }
+    const retry = await supabase
+      .from('refunds')
+      .update(cleanFields)
+      .eq('id', refundId)
+      .select()
+      .maybeSingle();
+    if (retry.error) throw retry.error;
+    return retry.data;
+  }
+  throw error;
+}
+
+function classifyCashfreeRefundStatus(gwStatus, errMsg = '') {
+  const norm = String(gwStatus || '').toUpperCase().trim();
+  if (norm === 'SUCCESS') {
+    return { dbStatus: 'completed', trackingStatus: 'REFUND_SUCCESS' };
+  }
+  if (norm === 'PENDING' || norm === 'ONHOLD' || norm === 'PROCESSING') {
+    return { dbStatus: 'processing', trackingStatus: 'REFUND_PROCESSING' };
+  }
+  if (norm === 'CANCELLED' || norm === 'FAILED' || errMsg) {
+    return { dbStatus: 'failed', trackingStatus: 'REFUND_FAILED' };
+  }
+  return { dbStatus: 'processing', trackingStatus: 'REFUND_PROCESSING' };
+}
+
+async function initiateCashfreeGatewayRefund({ orderId, refundAmount, refundId, reason }) {
+  if (!CASHFREE_APP_ID || !CASHFREE_SECRET_KEY) {
+    return {
+      dbStatus: 'failed',
+      trackingStatus: 'REFUND_FAILED',
+      gatewayStatus: 'GATEWAY_UNCONFIGURED',
+      errorMessage: 'Cashfree gateway credentials not configured on server.',
+    };
+  }
+
+  try {
+    const response = await axios.post(
+      `${CASHFREE_BASE_URL}/orders/${encodeURIComponent(orderId)}/refunds`,
+      {
+        refund_amount: Number(Number(refundAmount).toFixed(2)),
+        refund_id: refundId,
+        refund_note: String(reason || 'Order cancelled within 10-minute window').slice(0, 240),
+        refund_speed: 'STANDARD',
+      },
+      {
+        headers: {
+          'x-client-id': CASHFREE_APP_ID,
+          'x-client-secret': CASHFREE_SECRET_KEY,
+          'x-api-version': CASHFREE_API_VERSION,
+          'Content-Type': 'application/json',
+        },
+        timeout: 20000,
+      }
+    );
+
+    const data = response.data || {};
+    const gwStatus = String(data.refund_status || 'PENDING').toUpperCase();
+    const mapped = classifyCashfreeRefundStatus(gwStatus);
+    return {
+      ...mapped,
+      cfRefundId: data.cf_refund_id ? String(data.cf_refund_id) : null,
+      refundArn: data.refund_arn ? String(data.refund_arn) : null,
+      gatewayStatus: gwStatus,
+      raw: data,
+    };
+  } catch (err) {
+    const errData = err.response?.data || {};
+    const errMsg = errData.message || err.message || 'Cashfree refund initiation failed';
+    if (String(errData.code || '').toLowerCase().includes('already_exists') || err.response?.status === 409) {
+      return fetchCashfreeGatewayRefundStatus({ orderId, refundId });
+    }
+    return {
+      dbStatus: 'failed',
+      trackingStatus: 'REFUND_FAILED',
+      gatewayStatus: errData.code || 'ERROR',
+      errorMessage: errMsg,
+    };
+  }
+}
+
+async function fetchCashfreeGatewayRefundStatus({ orderId, refundId }) {
+  if (!CASHFREE_APP_ID || !CASHFREE_SECRET_KEY) {
+    return { dbStatus: 'processing', trackingStatus: 'REFUND_PROCESSING', gatewayStatus: 'UNKNOWN' };
+  }
+  try {
+    const response = await axios.get(
+      `${CASHFREE_BASE_URL}/orders/${encodeURIComponent(orderId)}/refunds/${encodeURIComponent(refundId)}`,
+      {
+        headers: {
+          'x-client-id': CASHFREE_APP_ID,
+          'x-client-secret': CASHFREE_SECRET_KEY,
+          'x-api-version': CASHFREE_API_VERSION,
+        },
+        timeout: 15000,
+      }
+    );
+    const data = response.data || {};
+    const gwStatus = String(data.refund_status || 'PENDING').toUpperCase();
+    const mapped = classifyCashfreeRefundStatus(gwStatus);
+    return {
+      ...mapped,
+      cfRefundId: data.cf_refund_id ? String(data.cf_refund_id) : null,
+      refundArn: data.refund_arn ? String(data.refund_arn) : null,
+      gatewayStatus: gwStatus,
+      statusDescription: data.status_description || null,
+      raw: data,
+    };
+  } catch (err) {
+    const errData = err.response?.data || {};
+    return {
+      dbStatus: 'processing',
+      trackingStatus: 'REFUND_PROCESSING',
+      gatewayStatus: errData.code || 'PENDING_CHECK',
+      errorMessage: errData.message || err.message,
+    };
+  }
+}
+
+async function syncOrInitiateExistingGatewayRefund({ refundRow, actor = 'system', allowInitiate = false }) {
+  let gwResult;
+  if (refundRow.gateway_refund_id || ['processing', 'completed'].includes(String(refundRow.status).toLowerCase())) {
+    gwResult = await fetchCashfreeGatewayRefundStatus({
+      orderId: refundRow.order_id,
+      refundId: refundRow.id,
+    });
+  } else if (allowInitiate) {
+    gwResult = await initiateCashfreeGatewayRefund({
+      orderId: refundRow.order_id,
+      refundAmount: Number(refundRow.refund_amount),
+      refundId: refundRow.id,
+      reason: refundRow.reason,
+    });
+  } else {
+    return { ...refundRow, tracking_status: normalizeRefundTrackingStatus(refundRow) };
+  }
+
+  const nextStatus = gwResult.dbStatus;
+  const finalRef = gwResult.refundArn || gwResult.cfRefundId || refundRow.transaction_reference || null;
+  const completedAt = nextStatus === 'completed' ? refundRow.completed_at || new Date().toISOString() : refundRow.completed_at;
+  const nextAudit = appendRefundAuditEntry(refundRow.audit_trail, {
+    actor,
+    fromStatus: normalizeRefundTrackingStatus(refundRow),
+    toStatus: gwResult.trackingStatus,
+    gatewayStatus: gwResult.gatewayStatus,
+    note: gwResult.errorMessage || gwResult.statusDescription || `Cashfree status: ${gwResult.gatewayStatus}`,
+  });
+
+  const updated = await safeUpdateRefund(refundRow.id, {
+    status: nextStatus,
+    transaction_reference: finalRef,
+    gateway_refund_id: gwResult.cfRefundId || refundRow.gateway_refund_id,
+    refund_arn: gwResult.refundArn || refundRow.refund_arn,
+    gateway_status: gwResult.gatewayStatus,
+    admin_notes: gwResult.errorMessage || refundRow.admin_notes,
+    completed_at: completedAt,
+    audit_trail: nextAudit,
+    updated_at: new Date().toISOString(),
+  });
+
+  if (nextStatus === 'completed') {
+    await safeUpdateOrderRecord(refundRow.order_id, {
+      payment_status: 'refunded',
+      updated_at: new Date().toISOString(),
+    });
+  }
+
+  return { ...updated, tracking_status: normalizeRefundTrackingStatus(updated) };
+}
+
+async function processCancellationRefundForOrder({ order, reason, actor = 'customer' }) {
+  const orderId = String(order.id);
+  const [{ data: orderItems }, { data: existingRefunds }, { data: walletRefundTxs }] = await Promise.all([
+    supabase.from('order_items').select('*').eq('order_id', orderId),
+    supabase.from('refunds').select('*').eq('order_id', orderId).order('created_at', { ascending: false }),
+    supabase.from('wallet_transactions').select('*').eq('type', 'refund'),
+  ]);
+
+  const refundsList = existingRefunds || [];
+  const completedRefund = refundsList.find((r) => String(r.status).toLowerCase() === 'completed');
+  if (completedRefund) {
+    return {
+      refund: { ...completedRefund, tracking_status: 'REFUND_SUCCESS' },
+      refundStatus: 'REFUND_SUCCESS',
+      noRefundRequired: false,
+      alreadyProcessed: true,
+    };
+  }
+  const activeGatewayRefund = refundsList.find((r) =>
+    ['processing', 'pending', 'approved'].includes(String(r.status).toLowerCase())
+  );
+
+  const stats = computeOrderFinancialRefundStats({
+    order,
+    orderItems: orderItems || [],
+    allRefunds: refundsList.filter((r) => activeGatewayRefund && r.id !== activeGatewayRefund.id),
+    walletRefundTxs: walletRefundTxs || [],
+  });
+
+  const pmUpper = String(order.payment_method || 'COD').toUpperCase();
+  const localPayStatus = String(order.payment_status || 'pending').toLowerCase();
+
+  if (localPayStatus === 'refunded' || stats.eligibleRefundable <= 0) {
+    return {
+      refund: refundsList[0] ? { ...refundsList[0], tracking_status: 'REFUND_SUCCESS' } : null,
+      refundStatus: 'REFUND_SUCCESS',
+      noRefundRequired: false,
+      alreadyProcessed: true,
+    };
+  }
+
+  if (pmUpper === 'WALLET') {
+    if (localPayStatus !== 'paid') {
+      return { refund: null, refundStatus: 'NONE', noRefundRequired: true };
+    }
+    const refId = activeGatewayRefund?.id || `REF_${Date.now()}_${Math.floor(Math.random() * 1000)}`;
+    const walletRes = await executeWalletRefundCredit({
+      userId: order.user_id,
+      orderId,
+      amount: stats.eligibleRefundable,
+      refundId: refId,
+      reason: reason || 'Order cancelled within 10-minute window',
+    });
+
+    const trail = appendRefundAuditEntry(activeGatewayRefund?.audit_trail, {
+      actor,
+      fromStatus: activeGatewayRefund ? normalizeRefundTrackingStatus(activeGatewayRefund) : 'NEW',
+      toStatus: 'REFUND_SUCCESS',
+      gatewayStatus: 'WALLET_CREDITED',
+      note: 'Refund credited to original Sabzee Wallet source',
+    });
+
+    const refundRow = activeGatewayRefund
+      ? await safeUpdateRefund(activeGatewayRefund.id, {
+          status: 'completed',
+          mode: 'wallet',
+          transaction_reference: walletRes.transaction?.id || refId,
+          wallet_transaction_id: walletRes.transaction?.id || null,
+          gateway_status: 'SUCCESS',
+          completed_at: new Date().toISOString(),
+          audit_trail: trail,
+          updated_at: new Date().toISOString(),
+        })
+      : await safeInsertRefundRecord({
+          id: refId,
+          order_id: orderId,
+          user_id: order.user_id,
+          customer_name: order.customer_name || 'Customer',
+          customer_phone: order.customer_phone || order.user_id,
+          original_order_amount: stats.originalOrderTotal,
+          refund_amount: stats.eligibleRefundable,
+          reason: reason || 'Customer cancelled within 10-minute window',
+          status: 'completed',
+          mode: 'wallet',
+          payment_method: 'WALLET',
+          transaction_reference: walletRes.transaction?.id || refId,
+          gateway_status: 'SUCCESS',
+          wallet_transaction_id: walletRes.transaction?.id || null,
+          processed_by: actor,
+          completed_at: new Date().toISOString(),
+          audit_trail: trail,
+        });
+
+    await safeUpdateOrderRecord(orderId, {
+      payment_status: 'refunded',
+      updated_at: new Date().toISOString(),
+    });
+
+    return {
+      refund: { ...refundRow, tracking_status: 'REFUND_SUCCESS' },
+      refundStatus: 'REFUND_SUCCESS',
+      noRefundRequired: false,
+    };
+  }
+
+  if (pmUpper === 'COD' && localPayStatus !== 'paid') {
+    return {
+      refund: null,
+      refundStatus: 'NONE',
+      noRefundRequired: true,
+      message: 'Order cancelled cleanly. No online payment refund is required for Cash on Delivery.',
+    };
+  }
+
+  let gatewayOrderStatus = localPayStatus === 'paid' ? 'PAID' : 'ACTIVE';
+  let gatewayPaidAmount = stats.eligibleRefundable;
+  if (CASHFREE_APP_ID && CASHFREE_SECRET_KEY) {
+    try {
+      const cfRes = await axios.get(`${CASHFREE_BASE_URL}/orders/${encodeURIComponent(orderId)}`, {
+        headers: {
+          'x-client-id': CASHFREE_APP_ID,
+          'x-client-secret': CASHFREE_SECRET_KEY,
+          'x-api-version': CASHFREE_API_VERSION,
+        },
+        timeout: 15000,
+      });
+      const gwData = cfRes.data || {};
+      gatewayOrderStatus = String(gwData.order_status || gatewayOrderStatus).toUpperCase();
+      if (gwData.order_amount && Number(gwData.order_amount) > 0) {
+        gatewayPaidAmount = Math.min(Number(gwData.order_amount), stats.eligibleRefundable);
+      }
+    } catch (cfErr) {
+      console.warn(`[Cancel Refund] Cashfree status check warning for ${orderId}:`, cfErr.message);
+    }
+  }
+
+  if (['FAILED', 'CANCELLED', 'TERMINATED', 'EXPIRED'].includes(gatewayOrderStatus)) {
+    await safeUpdateOrderRecord(orderId, {
+      payment_status: gatewayOrderStatus.toLowerCase(),
+      updated_at: new Date().toISOString(),
+    });
+    return {
+      refund: null,
+      refundStatus: 'NONE',
+      noRefundRequired: true,
+      gatewayOrderStatus,
+      message: `Order cancelled. Payment status was ${gatewayOrderStatus}, so no refund was required.`,
+    };
+  }
+
+  if (gatewayOrderStatus !== 'PAID') {
+    return {
+      refund: activeGatewayRefund
+        ? { ...activeGatewayRefund, tracking_status: normalizeRefundTrackingStatus(activeGatewayRefund) }
+        : null,
+      refundStatus: 'REFUND_PENDING',
+      awaitingPaymentReconciliation: true,
+      gatewayOrderStatus,
+      message: 'Order cancelled. Payment confirmation is still pending on gateway; if debited, an automatic original-source refund will trigger on reconciliation.',
+    };
+  }
+
+  if (localPayStatus !== 'paid') {
+    await safeUpdateOrderRecord(orderId, {
+      payment_status: 'paid',
+      updated_at: new Date().toISOString(),
+    });
+  }
+
+  if (activeGatewayRefund && String(activeGatewayRefund.status).toLowerCase() === 'processing') {
+    const synced = await syncOrInitiateExistingGatewayRefund({
+      refundRow: activeGatewayRefund,
+      actor,
+      allowInitiate: false,
+    });
+    return {
+      refund: synced,
+      refundStatus: synced.tracking_status,
+      noRefundRequired: false,
+    };
+  }
+
+  const refundId = activeGatewayRefund?.id || `REF_${Date.now()}_${Math.floor(Math.random() * 1000)}`;
+  const initTrail = appendRefundAuditEntry(activeGatewayRefund?.audit_trail, {
+    actor,
+    fromStatus: 'NEW',
+    toStatus: 'REFUND_PENDING',
+    gatewayStatus: 'INITIATING',
+    note: `Initiating original-source ${pmUpper} refund via Cashfree`,
+  });
+
+  const refundRecord = activeGatewayRefund
+    ? activeGatewayRefund
+    : await safeInsertRefundRecord({
+        id: refundId,
+        order_id: orderId,
+        user_id: order.user_id,
+        customer_name: order.customer_name || 'Customer',
+        customer_phone: order.customer_phone || order.user_id,
+        original_order_amount: stats.originalOrderTotal,
+        refund_amount: Number(gatewayPaidAmount.toFixed(2)),
+        reason: reason || 'Customer cancelled within 10-minute window',
+        status: 'pending',
+        mode: 'gateway',
+        payment_method: order.payment_method || 'UPI',
+        gateway_status: 'INITIATING',
+        processed_by: actor,
+        audit_trail: initTrail,
+      });
+
+  const gwRefund = await initiateCashfreeGatewayRefund({
+    orderId,
+    refundAmount: Number(gatewayPaidAmount.toFixed(2)),
+    refundId: refundRecord.id,
+    reason: reason || 'Order cancelled within 10-minute window',
+  });
+
+  const finalRef = gwRefund.refundArn || gwRefund.cfRefundId || null;
+  const doneTrail = appendRefundAuditEntry(refundRecord.audit_trail, {
+    actor,
+    fromStatus: 'REFUND_PENDING',
+    toStatus: gwRefund.trackingStatus,
+    gatewayStatus: gwRefund.gatewayStatus,
+    note: gwRefund.errorMessage || `Gateway refund response: ${gwRefund.gatewayStatus}`,
+  });
+
+  const updatedRefund = await safeUpdateRefund(refundRecord.id, {
+    status: gwRefund.dbStatus,
+    transaction_reference: finalRef,
+    gateway_refund_id: gwRefund.cfRefundId || null,
+    refund_arn: gwRefund.refundArn || null,
+    gateway_status: gwRefund.gatewayStatus,
+    admin_notes: gwRefund.errorMessage || null,
+    completed_at: gwRefund.dbStatus === 'completed' ? new Date().toISOString() : null,
+    audit_trail: doneTrail,
+    updated_at: new Date().toISOString(),
+  });
+
+  if (gwRefund.dbStatus === 'completed') {
+    await safeUpdateOrderRecord(orderId, {
+      payment_status: 'refunded',
+      updated_at: new Date().toISOString(),
+    });
+  }
+
+  return {
+    refund: { ...updatedRefund, tracking_status: gwRefund.trackingStatus },
+    refundStatus: gwRefund.trackingStatus,
+    noRefundRequired: false,
+    errorMessage: gwRefund.errorMessage,
+  };
+}
+
+app.post('/api/orders/:orderId/cancel', async (req, res) => {
+  const orderId = String(req.params.orderId || '').trim();
+  const userId = String(req.body.userId || '').trim();
+  const reason = String(req.body.reason || 'Cancelled by customer within 10-minute window').trim();
+
+  if (!orderId) {
+    return res.status(400).json({ error: 'Order ID is required.' });
+  }
+  if (inFlightOrderCancellations.has(orderId)) {
+    return res.status(409).json({ error: 'Cancellation is already in progress for this order.' });
+  }
+
+  inFlightOrderCancellations.add(orderId);
+  try {
+    const { data: order, error: ordErr } = await supabase
+      .from('orders')
+      .select('*')
+      .eq('id', orderId)
+      .maybeSingle();
+
+    if (ordErr) throw ordErr;
+    if (!order) {
+      return res.status(404).json({ error: `Order #${orderId} not found.` });
+    }
+
+    if (userId) {
+      const reqDigits = normalizePhone(userId).slice(-10);
+      const ordUserDigits = normalizePhone(order.user_id).slice(-10);
+      const ordPhoneDigits = normalizePhone(order.customer_phone).slice(-10);
+      if (
+        reqDigits &&
+        ordUserDigits !== reqDigits &&
+        ordPhoneDigits !== reqDigits &&
+        String(order.user_id) !== userId
+      ) {
+        return res.status(403).json({ error: 'You are not authorized to cancel this order.' });
+      }
+    }
+
+    if (isOrderCancelledStatus(order)) {
+      const result = await processCancellationRefundForOrder({
+        order,
+        reason,
+        actor: userId || 'customer',
+      });
+      return res.json({
+        success: true,
+        alreadyCancelled: true,
+        order,
+        ...result,
+      });
+    }
+
+    const currentStatus = String(order.order_status || order.status || 'placed').toLowerCase();
+    if (['delivered', 'returned', 'rejected'].includes(currentStatus)) {
+      return res.status(400).json({
+        error: `Order #${orderId} is already "${currentStatus}" and cannot be cancelled.`,
+      });
+    }
+
+    const createdMs = new Date(order.created_at).getTime();
+    const elapsedMs = Number.isFinite(createdMs) ? Math.max(0, Date.now() - createdMs) : CANCELLATION_WINDOW_MS + 1;
+    if (elapsedMs > CANCELLATION_WINDOW_MS) {
+      return res.status(400).json({
+        error: 'The 10-minute cancellation window has expired for this order.',
+        windowExpired: true,
+        elapsedSeconds: Math.floor(elapsedMs / 1000),
+      });
+    }
+
+    if (order.rider_id) {
+      try {
+        const { data: rData } = await supabase
+          .from('delivery_partners')
+          .select('active_orders_count')
+          .eq('id', order.rider_id)
+          .maybeSingle();
+        if (rData) {
+          const nextCount = Math.max(0, (rData.active_orders_count || 1) - 1);
+          await supabase
+            .from('delivery_partners')
+            .update({ active_orders_count: nextCount, status: nextCount === 0 ? 'available' : 'on_delivery' })
+            .eq('id', order.rider_id);
+        }
+      } catch (_) {}
+    }
+
+    const updatedOrder = await safeUpdateOrderRecord(orderId, {
+      order_status: 'cancelled',
+      status: 'cancelled',
+      cancelled_at: new Date().toISOString(),
+      cancellation_reason: reason,
+      updated_at: new Date().toISOString(),
+    });
+
+    const refundOutcome = await processCancellationRefundForOrder({
+      order: updatedOrder || { ...order, order_status: 'cancelled', status: 'cancelled' },
+      reason,
+      actor: userId || 'customer',
+    });
+
+    const messaging = getFcmMessaging();
+    const custUser = await findWalletUser(order.user_id);
+    if (messaging && custUser?.fcm_token) {
+      const fcmBody =
+        refundOutcome.refundStatus === 'REFUND_SUCCESS'
+          ? `Order #${orderId} cancelled. Refund of ₹${refundOutcome.refund?.refund_amount || order.total} confirmed to your original payment source.`
+          : refundOutcome.refundStatus === 'REFUND_PROCESSING'
+            ? `Order #${orderId} cancelled. Your original-source refund is being processed.`
+            : `Your order #${orderId} has been cancelled.`;
+      messaging
+        .send({
+          token: custUser.fcm_token,
+          notification: { title: 'Order Cancelled ❌', body: fcmBody },
+          data: { screen: 'orders', orderId },
+        })
+        .catch(() => {});
+    }
+
+    return res.json({
+      success: true,
+      alreadyCancelled: false,
+      order: updatedOrder || order,
+      ...refundOutcome,
+    });
+  } catch (err) {
+    console.error('[Customer Cancel Order Error]:', err);
+    return res.status(500).json({ error: err.message || 'Failed to cancel order.' });
+  } finally {
+    inFlightOrderCancellations.delete(orderId);
+  }
+});
+
+app.get('/api/orders/:orderId/refund-status', async (req, res) => {
+  try {
+    const orderId = String(req.params.orderId || '').trim();
+    const { data: order, error: ordErr } = await supabase
+      .from('orders')
+      .select('*')
+      .eq('id', orderId)
+      .maybeSingle();
+    if (ordErr) throw ordErr;
+    if (!order) return res.status(404).json({ error: 'Order not found.' });
+
+    const { data: refunds } = await supabase
+      .from('refunds')
+      .select('*')
+      .eq('order_id', orderId)
+      .order('created_at', { ascending: false });
+
+    let latestRefund = (refunds || [])[0] || null;
+
+    if (isOrderCancelledStatus(order)) {
+      if (!latestRefund && String(order.payment_method || '').toUpperCase() !== 'COD') {
+        const reconciled = await processCancellationRefundForOrder({
+          order,
+          reason: order.cancellation_reason || 'Cancelled order reconciliation',
+          actor: 'reconcile_status',
+        });
+        latestRefund = reconciled.refund;
+      } else if (
+        latestRefund &&
+        String(latestRefund.mode).toLowerCase() === 'gateway' &&
+        String(latestRefund.status).toLowerCase() === 'processing'
+      ) {
+        latestRefund = await syncOrInitiateExistingGatewayRefund({
+          refundRow: latestRefund,
+          actor: 'customer_refresh',
+          allowInitiate: false,
+        });
+      }
+    }
+
+    const { data: refreshedOrder } = await supabase.from('orders').select('*').eq('id', orderId).maybeSingle();
+    return res.json({
+      success: true,
+      order: refreshedOrder || order,
+      refund: latestRefund ? { ...latestRefund, tracking_status: normalizeRefundTrackingStatus(latestRefund) } : null,
+      refundStatus: latestRefund
+        ? normalizeRefundTrackingStatus(latestRefund)
+        : isOrderCancelledStatus(order) &&
+            String(order.payment_method || '').toUpperCase() !== 'COD' &&
+            String(order.payment_status || '').toLowerCase() === 'pending'
+          ? 'REFUND_PENDING'
+          : 'NONE',
+      refundReference: latestRefund?.transaction_reference || latestRefund?.refund_arn || latestRefund?.gateway_refund_id || null,
+    });
+  } catch (err) {
+    console.error('[Refund Status Lookup Error]:', err);
+    return res.status(500).json({ error: err.message || 'Failed to check refund status.' });
   }
 });
 
@@ -871,9 +3201,10 @@ async function creditUserWallet({ userId, amount, orderId, description, customer
   }
 
   // 4. Send real-time Push Notification via FCM if token is present
-  if (firebaseAdmin && existingUser?.fcm_token) {
+  const walletMessaging = getFcmMessaging();
+  if (walletMessaging && existingUser?.fcm_token) {
     try {
-      await admin.messaging().send({
+      await walletMessaging.send({
         token: existingUser.fcm_token,
         notification: {
           title: 'Wallet Recharged! 💰',
@@ -893,6 +3224,9 @@ async function creditUserWallet({ userId, amount, orderId, description, customer
       });
       console.log(`[Wallet] Push notification sent to ${targetId}`);
     } catch (fcmErr) {
+      if (isInvalidFcmTokenError(fcmErr)) {
+        await cleanInvalidFcmTokens([existingUser.fcm_token]);
+      }
       console.warn('[Wallet] FCM notification warning:', fcmErr.message);
     }
   }
@@ -914,8 +3248,8 @@ app.post('/api/wallet/create-order', async (req, res) => {
   try {
     const { userId, amount, customerPhone, customerName, customerEmail } = req.body;
 
-    if (!amount || Number(amount) < 1) {
-      return res.status(400).json({ error: 'Deposit amount must be at least ₹1.' });
+    if (!amount || Number(amount) < 100) {
+      return res.status(400).json({ error: 'Minimum wallet recharge amount is ₹100.' });
     }
 
     const phone = customerPhone || userId;
@@ -1136,10 +3470,24 @@ app.get('/api/cashfree/order-status/:orderId', async (req, res) => {
         }
       } else {
         try {
+          const { data: existingOrder } = await supabase
+            .from('orders')
+            .select('*')
+            .eq('id', orderId)
+            .maybeSingle();
+
           await supabase
             .from('orders')
             .update({ payment_status: 'paid' })
             .eq('id', orderId);
+
+          if (existingOrder && isOrderCancelledStatus(existingOrder)) {
+            await processCancellationRefundForOrder({
+              order: { ...existingOrder, payment_status: 'paid' },
+              reason: existingOrder.cancellation_reason || 'Cancelled while payment was pending',
+              actor: 'cashfree_status_reconcile',
+            });
+          }
         } catch (dbErr) {
           console.warn('[Cashfree Status Sync Warning]:', dbErr.message);
         }
@@ -1208,6 +3556,54 @@ app.post('/api/cashfree/webhook', async (req, res) => {
     const event = req.body || {};
     console.log('[Cashfree Webhook]:', JSON.stringify(event));
 
+    // Handle refund status webhook updates from Cashfree
+    if (event.type === 'REFUND_STATUS_WEBHOOK' || event.data?.refund) {
+      const refObj = event.data?.refund || {};
+      const rId = refObj.refund_id;
+      const orderId = refObj.order_id;
+      const gwStatus = String(refObj.refund_status || '').toUpperCase();
+      if (rId || orderId) {
+        const mapped = classifyCashfreeRefundStatus(gwStatus);
+        const query = rId
+          ? supabase.from('refunds').select('*').eq('id', rId).maybeSingle()
+          : supabase
+              .from('refunds')
+              .select('*')
+              .eq('order_id', orderId)
+              .order('created_at', { ascending: false })
+              .limit(1)
+              .maybeSingle();
+        const { data: existingRef } = await query;
+        if (existingRef) {
+          const finalRef = refObj.refund_arn || refObj.cf_refund_id || existingRef.transaction_reference;
+          const nextAudit = appendRefundAuditEntry(existingRef.audit_trail, {
+            actor: 'cashfree_webhook',
+            fromStatus: normalizeRefundTrackingStatus(existingRef),
+            toStatus: mapped.trackingStatus,
+            gatewayStatus: gwStatus,
+            note: refObj.status_description || `Cashfree refund webhook: ${gwStatus}`,
+          });
+          await safeUpdateRefund(existingRef.id, {
+            status: mapped.dbStatus,
+            transaction_reference: finalRef,
+            gateway_refund_id: refObj.cf_refund_id ? String(refObj.cf_refund_id) : existingRef.gateway_refund_id,
+            refund_arn: refObj.refund_arn ? String(refObj.refund_arn) : existingRef.refund_arn,
+            gateway_status: gwStatus,
+            completed_at: mapped.dbStatus === 'completed' ? new Date().toISOString() : existingRef.completed_at,
+            audit_trail: nextAudit,
+            updated_at: new Date().toISOString(),
+          });
+          if (mapped.dbStatus === 'completed' && existingRef.order_id) {
+            await safeUpdateOrderRecord(existingRef.order_id, {
+              payment_status: 'refunded',
+              updated_at: new Date().toISOString(),
+            });
+          }
+        }
+      }
+      return res.json({ received: true });
+    }
+
     // Handle payment success event
     const isSuccess =
       event.type === 'PAYMENT_SUCCESS_WEBHOOK' ||
@@ -1241,11 +3637,29 @@ app.post('/api/cashfree/webhook', async (req, res) => {
             }
           }
         } else {
+          const { data: existingOrder } = await supabase
+            .from('orders')
+            .select('*')
+            .eq('id', orderId)
+            .maybeSingle();
+
           await supabase
             .from('orders')
             .update({ payment_status: 'paid' })
             .eq('id', orderId);
           console.log(`[Cashfree Webhook] Order #${orderId} marked as paid in Supabase.`);
+
+          if (existingOrder && isOrderCancelledStatus(existingOrder)) {
+            try {
+              await processCancellationRefundForOrder({
+                order: { ...existingOrder, payment_status: 'paid' },
+                reason: existingOrder.cancellation_reason || 'Payment succeeded after cancellation request',
+                actor: 'cashfree_webhook_reconcile',
+              });
+            } catch (recErr) {
+              console.error('[Cashfree Webhook Cancelled Order Refund Error]:', recErr.message);
+            }
+          }
         }
       }
     }

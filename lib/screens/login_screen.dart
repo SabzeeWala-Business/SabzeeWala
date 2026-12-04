@@ -1,9 +1,29 @@
 import 'dart:convert';
+import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:sendotp_flutter_sdk/sendotp_flutter_sdk.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import '../constants/colors.dart';
 import '../constants/app_env.dart';
+import '../services/auth_assist_service.dart';
+
+class _IndianPhoneInputFormatter extends TextInputFormatter {
+  @override
+  TextEditingValue formatEditUpdate(
+    TextEditingValue oldValue,
+    TextEditingValue newValue,
+  ) {
+    String digits = newValue.text.replaceAll(RegExp(r'\D'), '');
+    if (digits.length > 10) {
+      digits = digits.substring(digits.length - 10);
+    }
+    return TextEditingValue(
+      text: digits,
+      selection: TextSelection.collapsed(offset: digits.length),
+    );
+  }
+}
 
 class LoginScreen extends StatefulWidget {
   const LoginScreen({super.key});
@@ -15,8 +35,11 @@ class LoginScreen extends StatefulWidget {
 class _LoginScreenState extends State<LoginScreen> {
   final TextEditingController _nameController = TextEditingController();
   final TextEditingController _phoneController = TextEditingController();
+  final FocusNode _phoneFocusNode = FocusNode();
   final _formKey = GlobalKey<FormState>();
   bool _isLoading = false;
+  bool _hasRequestedPhoneHint = false;
+  bool _isRequestingPhoneHint = false;
 
   // Loaded securely from environment / AppEnv
   static const String msg91WidgetId = AppEnv.msg91WidgetId;
@@ -37,7 +60,36 @@ class _LoginScreenState extends State<LoginScreen> {
   void dispose() {
     _nameController.dispose();
     _phoneController.dispose();
+    _phoneFocusNode.dispose();
     super.dispose();
+  }
+
+  Future<void> _showPhoneNumberSuggestions({bool manualTrigger = false}) async {
+    if (_isRequestingPhoneHint) return;
+    if (!manualTrigger && (_hasRequestedPhoneHint || _phoneController.text.isNotEmpty)) {
+      return;
+    }
+    if (defaultTargetPlatform != TargetPlatform.android) return;
+
+    _hasRequestedPhoneHint = true;
+    _isRequestingPhoneHint = true;
+    try {
+      final suggested = await AuthAssistService.requestPhoneNumberHint();
+      if (!mounted) return;
+      if (suggested != null && suggested.length == 10) {
+        // Populate input only after explicit user selection in the OS picker; never auto-submit.
+        setState(() {
+          _phoneController.value = TextEditingValue(
+            text: suggested,
+            selection: TextSelection.collapsed(offset: suggested.length),
+          );
+        });
+      } else if (_phoneController.text.isEmpty) {
+        _phoneFocusNode.requestFocus();
+      }
+    } finally {
+      _isRequestingPhoneHint = false;
+    }
   }
 
   bool get _isFormValid {
@@ -175,168 +227,411 @@ class _LoginScreenState extends State<LoginScreen> {
 
   @override
   Widget build(BuildContext context) {
-    final double W = MediaQuery.of(context).size.width;
-    final double H = MediaQuery.of(context).size.height;
-
-    double scaledWidth;
-    double xxHeight = H;
-    double leftOffset;
-    double topOffset = 0;
-
-    // Background image has an aspect ratio of 1000:1500 (2:3)
-    if (H * (2 / 3) >= W) {
-      // Height matches screen height
-      // We scale the width to be the average of fill and cover, showing more side fruits with minor compression
-      scaledWidth = (W + (H * 2 / 3)) / 2;
-      leftOffset = (scaledWidth - W) / 2;
-    } else {
-      // Width matches screen width
-      scaledWidth = W;
-      xxHeight = W * 1.5;
-      leftOffset = 0;
-      topOffset = (xxHeight - H) / 2;
-    }
-
-    // Coordinates mapping from mockup image (size 1000x1500)
-    // Input box: left=218px (21.8%), width=564px (56.4%), top=908px (60.5%), height=76px (5.1%)
-    final double inputLeft = (0.218 * scaledWidth) - leftOffset;
-    final double inputWidth = 0.564 * scaledWidth;
-    final double inputTop = (0.605 * xxHeight) - topOffset;
-    final double inputHeight = 0.051 * xxHeight;
-
-    // Continue button: top=1002px (66.8%), height=76px (5.1%)
-    final double buttonTop = (0.668 * xxHeight) - topOffset;
-    final double buttonHeight = 0.051 * xxHeight;
+    final bool hasDigits = _phoneController.text.isNotEmpty;
+    final bool isValidNumber = _isFormValid;
 
     return Scaffold(
       backgroundColor: Colors.white,
-      resizeToAvoidBottomInset: false, // Prevents resizing background when keyboard is shown
-      body: Form(
-        key: _formKey,
-        child: Stack(
-          children: [
-            // Mockup Background Image (Full Screen - Sized to match intermediate scale)
-            Positioned(
-              left: -leftOffset,
-              top: -topOffset,
-              width: scaledWidth,
-              height: xxHeight,
-              child: Image.asset(
-                'assets/images/Login Screen.png',
-                fit: BoxFit.fill,
-              ),
-            ),
-
-            // Working Mobile Number Input Overlay (Completely transparent inside printed box)
-            Positioned(
-              left: inputLeft,
-              width: inputWidth,
-              top: inputTop,
-              height: inputHeight,
-              child: Container(
-                decoration: BoxDecoration(
-                  color: Colors.transparent, // transparent background
-                  borderRadius: BorderRadius.circular(30),
-                ),
-                child: Stack(
-                  children: [
-                    // If user starts typing, overlay a white mask on the right to cover the printed hint text
-                    if (_phoneController.text.isNotEmpty)
-                      Positioned(
-                        left: inputWidth * 0.40, // start after flag dropdown and vertical separator line
-                        right: 2,
-                        top: 2,
-                        bottom: 2,
+      resizeToAvoidBottomInset: true,
+      body: SafeArea(
+        top: false,
+        child: Form(
+          key: _formKey,
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              // 1. Curved Veggies Header matching Brand & OTP Screen
+              Stack(
+                clipBehavior: Clip.none,
+                children: [
+                  SizedBox(
+                    height: (MediaQuery.of(context).size.height * 0.27).clamp(150.0, 240.0),
+                    width: double.infinity,
+                    child: Image.asset(
+                      'assets/images/login_veggies_header.png',
+                      fit: BoxFit.cover,
+                      alignment: Alignment.bottomCenter,
+                    ),
+                  ),
+                  Positioned(
+                    bottom: -30,
+                    left: 0,
+                    right: 0,
+                    child: Center(
+                      child: Container(
+                        width: 68,
+                        height: 68,
+                        decoration: BoxDecoration(
+                          color: Colors.white,
+                          shape: BoxShape.circle,
+                          boxShadow: [
+                            BoxShadow(
+                              color: Colors.black.withValues(alpha: 0.10),
+                              blurRadius: 14,
+                              offset: const Offset(0, 4),
+                            ),
+                          ],
+                        ),
+                        padding: const EdgeInsets.all(5),
                         child: Container(
-                          color: Colors.white, // hides the background hint text
+                          decoration: const BoxDecoration(
+                            color: Color(0xFF2E7D32),
+                            shape: BoxShape.circle,
+                          ),
+                          child: ClipOval(
+                            child: Image.asset(
+                              'assets/images/SabzeeWala icon.png',
+                              fit: BoxFit.cover,
+                              errorBuilder: (_, __, ___) => const Icon(
+                                Icons.eco_rounded,
+                                color: Colors.white,
+                                size: 30,
+                              ),
+                            ),
+                          ),
                         ),
                       ),
+                    ),
+                  ),
+                ],
+              ),
+              const SizedBox(height: 42),
 
-                    // TextFormField Row
-                    Padding(
-                      padding: const EdgeInsets.symmetric(horizontal: 14),
-                      child: Row(
+              // 2. Responsive Sign-In Form Content
+              Expanded(
+                child: SingleChildScrollView(
+                  physics: const ClampingScrollPhysics(),
+                  padding: const EdgeInsets.fromLTRB(24, 0, 24, 24),
+                  child: Center(
+                    child: ConstrainedBox(
+                      constraints: const BoxConstraints(maxWidth: 440),
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.stretch,
                         children: [
-                          // Left transparent spacer matching flag + +91 drop area to align inputs
-                          Container(
-                            width: inputWidth * 0.35,
-                            color: Colors.transparent,
-                          ),
-                          Expanded(
-                            child: TextFormField(
-                              controller: _phoneController,
-                              keyboardType: TextInputType.phone,
-                              maxLength: 10,
-                              onChanged: (_) => setState(() {}),
-                              style: const TextStyle(
-                                fontSize: 13,
-                                fontWeight: FontWeight.bold,
-                                color: AppColors.textDark,
-                                letterSpacing: 0.8,
-                              ),
-                              decoration: const InputDecoration(
-                                hintText: '', // Empty: shows mockup's printed hint text underneath
-                                counterText: '',
-                                border: InputBorder.none,
-                                enabledBorder: InputBorder.none,
-                                focusedBorder: InputBorder.none,
-                                contentPadding: EdgeInsets.symmetric(vertical: 10),
-                              ),
-                              validator: (value) {
-                                if (value == null || value.isEmpty) {
-                                  return 'Required';
-                                }
-                                if (value.length != 10) {
-                                  return 'Invalid';
-                                }
-                                return null;
-                              },
+                          const Text(
+                            'India\'s Fresh Sabzee App',
+                            textAlign: TextAlign.center,
+                            style: TextStyle(
+                              fontSize: 22,
+                              fontWeight: FontWeight.w900,
+                              color: Color(0xFF1B5E20),
+                              letterSpacing: -0.3,
                             ),
+                          ),
+                          const SizedBox(height: 6),
+                          const Text(
+                            'Log in or sign up with your 10-digit mobile number',
+                            textAlign: TextAlign.center,
+                            style: TextStyle(
+                              fontSize: 13.5,
+                              color: AppColors.textLight,
+                              fontWeight: FontWeight.w500,
+                            ),
+                          ),
+                          const SizedBox(height: 24),
+
+                          // Centered, well-proportioned mobile number entry box
+                          AutofillGroup(
+                            child: Container(
+                              height: 58,
+                              padding: const EdgeInsets.symmetric(horizontal: 14),
+                              decoration: BoxDecoration(
+                                color: const Color(0xFFF9FCF9),
+                                borderRadius: BorderRadius.circular(16),
+                                border: Border.all(
+                                  color: _phoneFocusNode.hasFocus || isValidNumber
+                                      ? AppColors.primary
+                                      : const Color(0xFFDCE7DC),
+                                  width: _phoneFocusNode.hasFocus ? 1.7 : 1.2,
+                                ),
+                                boxShadow: [
+                                  BoxShadow(
+                                    color: AppColors.primary.withValues(alpha: 0.04),
+                                    blurRadius: 10,
+                                    offset: const Offset(0, 3),
+                                  ),
+                                ],
+                              ),
+                              child: Row(
+                                crossAxisAlignment: CrossAxisAlignment.center,
+                                children: [
+                                  Container(
+                                    padding: const EdgeInsets.symmetric(
+                                      horizontal: 8,
+                                      vertical: 6,
+                                    ),
+                                    decoration: BoxDecoration(
+                                      color: Colors.white,
+                                      borderRadius: BorderRadius.circular(10),
+                                      border: Border.all(
+                                        color: const Color(0xFFE4ECE4),
+                                      ),
+                                    ),
+                                    child: const Row(
+                                      mainAxisSize: MainAxisSize.min,
+                                      children: [
+                                        Text(
+                                          '🇮🇳',
+                                          style: TextStyle(fontSize: 16),
+                                        ),
+                                        SizedBox(width: 5),
+                                        Text(
+                                          '+91',
+                                          style: TextStyle(
+                                            fontSize: 16,
+                                            fontWeight: FontWeight.w800,
+                                            color: AppColors.textDark,
+                                          ),
+                                        ),
+                                      ],
+                                    ),
+                                  ),
+                                  Container(
+                                    height: 26,
+                                    width: 1.2,
+                                    margin: const EdgeInsets.symmetric(horizontal: 12),
+                                    color: const Color(0xFFD8E3D8),
+                                  ),
+                                  Expanded(
+                                    child: TextFormField(
+                                      controller: _phoneController,
+                                      focusNode: _phoneFocusNode,
+                                      keyboardType: TextInputType.phone,
+                                      textInputAction: TextInputAction.done,
+                                      textAlignVertical: TextAlignVertical.center,
+                                      autofillHints: const [
+                                        AutofillHints.telephoneNumberNational,
+                                        AutofillHints.telephoneNumber,
+                                      ],
+                                      inputFormatters: [
+                                        _IndianPhoneInputFormatter(),
+                                      ],
+                                      onTap: () {
+                                        setState(() {});
+                                        _showPhoneNumberSuggestions();
+                                      },
+                                      onChanged: (_) => setState(() {}),
+                                      onFieldSubmitted: (_) {
+                                        if (_isFormValid && !_isLoading) {
+                                          _handleSendOtp();
+                                        }
+                                      },
+                                      style: const TextStyle(
+                                        fontSize: 18,
+                                        fontWeight: FontWeight.w700,
+                                        color: AppColors.textDark,
+                                        letterSpacing: 1.2,
+                                        height: 1.2,
+                                      ),
+                                      decoration: InputDecoration(
+                                        hintText: 'Enter mobile number',
+                                        hintStyle: TextStyle(
+                                          fontSize: 15.5,
+                                          fontWeight: FontWeight.w500,
+                                          color: Colors.grey.shade400,
+                                          letterSpacing: 0.2,
+                                        ),
+                                        isDense: true,
+                                        counterText: '',
+                                        errorStyle: const TextStyle(
+                                          fontSize: 0,
+                                          height: 0,
+                                        ),
+                                        border: InputBorder.none,
+                                        enabledBorder: InputBorder.none,
+                                        focusedBorder: InputBorder.none,
+                                        contentPadding:
+                                            const EdgeInsets.symmetric(vertical: 12),
+                                      ),
+                                      validator: (value) {
+                                        if (value == null || value.isEmpty) {
+                                          return 'Required';
+                                        }
+                                        if (value.length != 10) {
+                                          return 'Invalid';
+                                        }
+                                        return null;
+                                      },
+                                    ),
+                                  ),
+                                  if (hasDigits)
+                                    IconButton(
+                                      tooltip: 'Clear number',
+                                      padding: EdgeInsets.zero,
+                                      constraints: const BoxConstraints(
+                                        minWidth: 32,
+                                        minHeight: 32,
+                                      ),
+                                      icon: Icon(
+                                        Icons.close_rounded,
+                                        size: 18,
+                                        color: Colors.grey.shade500,
+                                      ),
+                                      onPressed: () {
+                                        setState(() {
+                                          _phoneController.clear();
+                                        });
+                                        _phoneFocusNode.requestFocus();
+                                      },
+                                    )
+                                  else if (defaultTargetPlatform == TargetPlatform.android)
+                                    IconButton(
+                                      tooltip: 'Choose device number',
+                                      padding: EdgeInsets.zero,
+                                      constraints: const BoxConstraints(
+                                        minWidth: 34,
+                                        minHeight: 34,
+                                      ),
+                                      icon: const Icon(
+                                        Icons.sim_card_outlined,
+                                        size: 20,
+                                        color: AppColors.primary,
+                                      ),
+                                      onPressed: () => _showPhoneNumberSuggestions(
+                                        manualTrigger: true,
+                                      ),
+                                    ),
+                                ],
+                              ),
+                            ),
+                          ),
+
+                          if (defaultTargetPlatform == TargetPlatform.android && !hasDigits) ...[
+                            const SizedBox(height: 10),
+                            Align(
+                              alignment: Alignment.center,
+                              child: InkWell(
+                                borderRadius: BorderRadius.circular(20),
+                                onTap: () => _showPhoneNumberSuggestions(
+                                  manualTrigger: true,
+                                ),
+                                child: Container(
+                                  padding: const EdgeInsets.symmetric(
+                                    horizontal: 12,
+                                    vertical: 6,
+                                  ),
+                                  decoration: BoxDecoration(
+                                    color: AppColors.primaryLight,
+                                    borderRadius: BorderRadius.circular(20),
+                                    border: Border.all(
+                                      color: AppColors.primary.withValues(alpha: 0.25),
+                                    ),
+                                  ),
+                                  child: const Row(
+                                    mainAxisSize: MainAxisSize.min,
+                                    children: [
+                                      Icon(
+                                        Icons.phone_android_rounded,
+                                        size: 14,
+                                        color: AppColors.primary,
+                                      ),
+                                      SizedBox(width: 6),
+                                      Flexible(
+                                        child: Text(
+                                          'Suggest mobile number from device',
+                                          overflow: TextOverflow.ellipsis,
+                                          style: TextStyle(
+                                            fontSize: 12,
+                                            fontWeight: FontWeight.w700,
+                                            color: AppColors.primary,
+                                          ),
+                                        ),
+                                      ),
+                                    ],
+                                  ),
+                                ),
+                              ),
+                            ),
+                          ],
+
+                          const SizedBox(height: 20),
+
+                          // Prominent Continue Button
+                          ElevatedButton(
+                            onPressed: _isLoading
+                                ? null
+                                : () {
+                                    if (_isFormValid) {
+                                      _handleSendOtp();
+                                    } else {
+                                      ScaffoldMessenger.of(context).showSnackBar(
+                                        const SnackBar(
+                                          content: Text(
+                                            'Please enter a valid 10-digit mobile number',
+                                          ),
+                                          backgroundColor: Colors.redAccent,
+                                        ),
+                                      );
+                                    }
+                                  },
+                            style: ElevatedButton.styleFrom(
+                              backgroundColor: isValidNumber
+                                  ? AppColors.primary
+                                  : const Color(0xFF9AC59C),
+                              foregroundColor: Colors.white,
+                              minimumSize: const Size.fromHeight(54),
+                              elevation: 0,
+                              shape: RoundedRectangleBorder(
+                                borderRadius: BorderRadius.circular(14),
+                              ),
+                            ),
+                            child: _isLoading
+                                ? const SizedBox(
+                                    width: 22,
+                                    height: 22,
+                                    child: CircularProgressIndicator(
+                                      color: Colors.white,
+                                      strokeWidth: 2.3,
+                                    ),
+                                  )
+                                : const Row(
+                                    mainAxisAlignment: MainAxisAlignment.center,
+                                    children: [
+                                      Text(
+                                        'Continue',
+                                        style: TextStyle(
+                                          fontSize: 16,
+                                          fontWeight: FontWeight.w800,
+                                          letterSpacing: 0.2,
+                                        ),
+                                      ),
+                                      SizedBox(width: 8),
+                                      Icon(Icons.arrow_forward_rounded, size: 19),
+                                    ],
+                                  ),
+                          ),
+                          const SizedBox(height: 18),
+
+                          Row(
+                            mainAxisAlignment: MainAxisAlignment.center,
+                            children: [
+                              const Icon(
+                                Icons.verified_user_outlined,
+                                size: 14,
+                                color: AppColors.primary,
+                              ),
+                              const SizedBox(width: 6),
+                              Flexible(
+                                child: Text(
+                                  'Fast & secure OTP login • Delivery in 14 mins',
+                                  textAlign: TextAlign.center,
+                                  style: TextStyle(
+                                    fontSize: 11.5,
+                                    color: Colors.grey.shade600,
+                                    fontWeight: FontWeight.w500,
+                                  ),
+                                ),
+                              ),
+                            ],
                           ),
                         ],
                       ),
                     ),
-                  ],
+                  ),
                 ),
               ),
-            ),
-
-            // Working Continue Button Overlay (Transparent tap area overlaying the printed button)
-            Positioned(
-              left: inputLeft,
-              width: inputWidth,
-              top: buttonTop,
-              height: buttonHeight,
-              child: InkWell(
-                onTap: (_isFormValid && !_isLoading) ? _handleSendOtp : () {
-                  if (!_isFormValid) {
-                    ScaffoldMessenger.of(context).showSnackBar(
-                      const SnackBar(
-                        content: Text("Please enter a valid 10-digit mobile number"),
-                        backgroundColor: Colors.redAccent,
-                      ),
-                    );
-                  }
-                },
-                borderRadius: BorderRadius.circular(30),
-                child: Container(
-                  color: Colors.transparent,
-                  child: _isLoading
-                      ? const Center(
-                          child: SizedBox(
-                            width: 20,
-                            height: 20,
-                            child: CircularProgressIndicator(
-                              color: Colors.white,
-                              strokeWidth: 2,
-                            ),
-                          ),
-                        )
-                      : null,
-                ),
-              ),
-            ),
-          ],
+            ],
+          ),
         ),
       ),
     );

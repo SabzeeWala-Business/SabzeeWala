@@ -3,6 +3,7 @@ import 'package:provider/provider.dart';
 import 'package:supabase_flutter/supabase_flutter.dart';
 import 'package:firebase_core/firebase_core.dart';
 import 'package:firebase_messaging/firebase_messaging.dart';
+import 'package:url_launcher/url_launcher.dart';
 import 'firebase_options.dart';
 import 'services/notification_service.dart';
 import 'constants/colors.dart';
@@ -13,10 +14,44 @@ import 'screens/otp_screen.dart';
 import 'screens/main_shell.dart';
 import 'screens/complete_profile_screen.dart';
 import 'screens/orders_screen.dart';
+import 'screens/wallet_screen.dart';
+import 'screens/coupon_screen.dart';
+import 'screens/cart_screen.dart';
+import 'screens/category_screen.dart';
 import 'constants/app_env.dart';
 
 // Global navigator key for notification tap deep-linking
 final GlobalKey<NavigatorState> navigatorKey = GlobalKey<NavigatorState>();
+
+Future<void> _handleNotificationNavigation(Map<String, dynamic> data) async {
+  final actionUrl = data['action_url']?.toString().trim() ?? '';
+  if (actionUrl.startsWith('http://') || actionUrl.startsWith('https://')) {
+    final uri = Uri.tryParse(actionUrl);
+    if (uri != null && await canLaunchUrl(uri)) {
+      await launchUrl(uri, mode: LaunchMode.externalApplication);
+      return;
+    }
+  }
+
+  final rawRoute = actionUrl.startsWith('/')
+      ? actionUrl.toLowerCase()
+      : '/${(data['screen'] ?? 'home').toString().trim().toLowerCase()}';
+
+  const supportedRoutes = {
+    '/orders': '/orders',
+    '/wallet': '/wallet',
+    '/offers': '/offers',
+    '/coupons': '/coupons',
+    '/cart': '/cart',
+    '/categories': '/categories',
+    '/home': '/home',
+  };
+
+  final targetRoute = supportedRoutes[rawRoute];
+  if (targetRoute != null) {
+    navigatorKey.currentState?.pushNamed(targetRoute);
+  }
+}
 
 // Supabase credentials loaded securely from environment / AppEnv
 const String supabaseUrl = AppEnv.supabaseUrl;
@@ -85,10 +120,7 @@ void main() async {
     FirebaseMessaging.onBackgroundMessage(firebaseMessagingBackgroundHandler);
     await NotificationService.instance.initialize(
       onNotificationTap: (data) {
-        final screen = data['screen'];
-        if (screen == 'orders') {
-          navigatorKey.currentState?.pushNamed('/orders');
-        }
+        _handleNotificationNavigation(data);
       },
     );
     print("Firebase & FCM successfully initialized.");
@@ -186,6 +218,11 @@ class SabzeeWalaApp extends StatelessWidget {
         '/home': (context) => const MainShell(),
         '/complete_profile': (context) => const CompleteProfileScreen(),
         '/orders': (context) => const OrdersScreen(),
+        '/wallet': (context) => const WalletScreen(),
+        '/offers': (context) => const CouponScreen(),
+        '/coupons': (context) => const CouponScreen(),
+        '/cart': (context) => const CartScreen(showBackButton: true),
+        '/categories': (context) => const CategoryScreen(),
       },
     );
   }

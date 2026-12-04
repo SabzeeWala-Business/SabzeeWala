@@ -13,6 +13,7 @@ import 'package:supabase_flutter/supabase_flutter.dart';
 import '../widgets/product_image.dart';
 import '../services/notification_service.dart';
 import '../services/cashfree_service.dart';
+import '../utils/delivery_slots.dart';
 import 'package:http/http.dart' as http;
 
 class AppState extends ChangeNotifier {
@@ -28,7 +29,7 @@ class AppState extends ChangeNotifier {
   final Set<String> _outOfStockProductIds = {};
   Set<String> get outOfStockProductIds => _outOfStockProductIds;
 
-  String _userCurrentLocation = "123, MG Road, Darbhanga";
+  String _userCurrentLocation = "";
   String get userCurrentLocation => _userCurrentLocation;
 
   bool _hasSelectedLocation = false;
@@ -52,22 +53,25 @@ class AppState extends ChangeNotifier {
 
   Future<void> determineAndSetLiveLocation() async {
     try {
-      final String loc = await fetchLiveLocation();
+      final Map<String, String> details = await fetchLiveLocationDetails();
+      final String loc = details['addressLine'] ?? '';
+      final String city = details['city'] ?? '';
+      final String pinCode = details['pinCode'] ?? '';
       _userCurrentLocation = loc;
       await setHasSelectedLocation(true);
       final prefs = await SharedPreferences.getInstance();
       await prefs.setString('user_current_location', loc);
-      
-      // Also save the live location as an Address so it displays in Checkout and is saved!
+
+      // Save the actual geocoded GPS address without hardcoded sample defaults
       final newAddr = Address(
         id: generateUuid(),
         title: 'Current GPS',
-        fullName: userName.isNotEmpty ? userName : 'User Name',
-        mobile: userMobile ?? '9876543210',
+        fullName: userName.isNotEmpty && userName != 'User Name' ? userName : 'Customer',
+        mobile: userMobile ?? '',
         addressLine: loc,
-        landmark: 'Near GPS Coordinates',
-        city: 'Darbhanga', // default city
-        pinCode: '846004', // default pin
+        landmark: '',
+        city: city,
+        pinCode: pinCode,
         isSelected: true,
       );
       addAddress(newAddr);
@@ -77,7 +81,7 @@ class AppState extends ChangeNotifier {
     }
   }
 
-  Future<String> fetchLiveLocation() async {
+  Future<Map<String, String>> fetchLiveLocationDetails() async {
     bool serviceEnabled;
     LocationPermission permission;
 
@@ -123,12 +127,25 @@ class AppState extends ChangeNotifier {
         if (locality.isNotEmpty) parts.add(locality);
         if (postalCode.isNotEmpty) parts.add(postalCode);
 
-        return parts.isEmpty ? "Current Location" : parts.join(", ");
+        return {
+          'addressLine': parts.isEmpty ? "Current Location" : parts.join(", "),
+          'city': locality,
+          'pinCode': postalCode,
+        };
       }
     } catch (e) {
       print("Geocoding failed: $e");
     }
-    return "${position.latitude.toStringAsFixed(4)}, ${position.longitude.toStringAsFixed(4)}";
+    return {
+      'addressLine': "${position.latitude.toStringAsFixed(4)}, ${position.longitude.toStringAsFixed(4)}",
+      'city': '',
+      'pinCode': '',
+    };
+  }
+
+  Future<String> fetchLiveLocation() async {
+    final details = await fetchLiveLocationDetails();
+    return details['addressLine'] ?? "Current Location";
   }
 
   bool _isAuthLoading = true;
@@ -143,19 +160,7 @@ class AppState extends ChangeNotifier {
   }
 
   void _ensureDefaultAddress() {
-    if (_addresses.isEmpty) {
-      _addresses.add(Address(
-        id: 'default_location_addr',
-        title: 'Home',
-        fullName: (_userName.isNotEmpty && _userName != 'User Name') ? _userName : 'Customer',
-        mobile: _userMobile ?? '9876543210',
-        addressLine: _userCurrentLocation.isNotEmpty ? _userCurrentLocation : '123, MG Road, Darbhanga',
-        landmark: 'Near City Landmark',
-        city: 'Darbhanga',
-        pinCode: '846004',
-        isSelected: true,
-      ));
-    } else {
+    if (_addresses.isNotEmpty) {
       _userCurrentLocation = selectedAddress?.addressLine ?? _userCurrentLocation;
     }
   }
@@ -171,18 +176,19 @@ class AppState extends ChangeNotifier {
       }
       _walletBalance = prefs.getDouble('wallet_balance') ?? 0.0;
 
-      // Load saved addresses from local cache
+      // Load saved addresses from local cache (excluding legacy synthetic defaults)
       final savedAddressesJson = prefs.getStringList('local_addresses_cache');
       if (savedAddressesJson != null && savedAddressesJson.isNotEmpty) {
-        final List<Address> localAddresses = savedAddressesJson.map((str) {
-          return Address.fromJson(json.decode(str) as Map<String, dynamic>);
-        }).toList();
-        
+        final List<Address> localAddresses = savedAddressesJson
+            .map((str) => Address.fromJson(json.decode(str) as Map<String, dynamic>))
+            .where((a) => a.id != 'default_location_addr')
+            .toList();
+
         // Only update if current list is empty to prevent overwriting backend sync
-        if (_addresses.isEmpty) {
+        if (_addresses.isEmpty && localAddresses.isNotEmpty) {
           _addresses.addAll(localAddresses);
         }
-        if (localAddresses.any((a) => a.id != 'default_location_addr')) {
+        if (localAddresses.isNotEmpty) {
           _hasSelectedLocation = true;
         }
       }
@@ -397,12 +403,16 @@ class AppState extends ChangeNotifier {
       notifyListeners();
     }
 
-    // Pre-cache only priority banner & category images smoothly in background
+    // Pre-cache priority category & product thumbnails cleanly in shared ImageCache tier
     try {
-      for (final cat in _categories.take(6)) {
-        if (cat.imageUrl.startsWith('http')) {
-          CachedNetworkImageProvider(cat.imageUrl).resolve(const ImageConfiguration());
-        }
+      for (final cat in _categories.take(10)) {
+        ProductImage.precacheUrl(cat.imageUrl);
+      }
+      for (final prod in _products.take(24)) {
+        ProductImage.precacheUrl(prod.imageUrl);
+      }
+      for (final item in _cart.values) {
+        ProductImage.precacheUrl(item.product.imageUrl);
       }
     } catch (_) {}
 
@@ -3125,17 +3135,7 @@ class AppState extends ChangeNotifier {
         orElse: () => _addresses.first,
       );
     }
-    return Address(
-      id: 'default_location_addr',
-      title: 'Home',
-      fullName: (userName.isNotEmpty && userName != 'User Name') ? userName : 'Customer',
-      mobile: userMobile ?? '9876543210',
-      addressLine: _userCurrentLocation.isNotEmpty ? _userCurrentLocation : '123, MG Road, Darbhanga',
-      landmark: 'Near City Landmark',
-      city: 'Darbhanga',
-      pinCode: '846004',
-      isSelected: true,
-    );
+    return null;
   }
 
   Future<void> _saveAddressesToLocalCache() async {
@@ -3215,6 +3215,13 @@ class AppState extends ChangeNotifier {
 
   Future<String?> validateCartAndCheckout() async {
     if (_cart.isEmpty) return null;
+    if (_selectedDeliverySlot != null &&
+        !DeliverySlotHelper.isSlotStringValid(_selectedDeliverySlot!)) {
+      final expired = _selectedDeliverySlot;
+      _selectedDeliverySlot = null;
+      notifyListeners();
+      return "Your scheduled delivery slot ($expired) has already passed. Please pick an upcoming slot or use instant delivery.";
+    }
     if (!_supabaseService.isSupabaseAvailable) return null;
 
     try {
@@ -3312,8 +3319,111 @@ class AppState extends ChangeNotifier {
 
   // Orders State
   final List<Order> _orders = [];
+  final Set<String> _cancellingOrderIds = {};
 
   List<Order> get orders => _orders;
+  bool isCancellingOrder(String orderId) => _cancellingOrderIds.contains(orderId);
+
+  Future<Map<String, dynamic>> cancelOrderWithinWindow({
+    required String orderId,
+    String reason = 'Cancelled by customer within 10-minute window',
+    http.Client? httpClient,
+  }) async {
+    if (_cancellingOrderIds.contains(orderId)) {
+      return {'success': false, 'alreadyInProgress': true};
+    }
+
+    final int idx = _orders.indexWhere((o) => o.id == orderId);
+    if (idx != -1) {
+      final Order target = _orders[idx];
+      if (!target.isWithinCancellationWindow()) {
+        throw Exception('The 10-minute cancellation window has expired for this order.');
+      }
+    }
+
+    _cancellingOrderIds.add(orderId);
+    notifyListeners();
+    try {
+      final uid = userMobile ?? _supabaseService.currentUserId;
+      final res = await CashfreeService().cancelOrderWithRefund(
+        orderId: orderId,
+        userId: uid,
+        reason: reason,
+        httpClient: httpClient,
+      );
+
+      final Map<String, dynamic>? ordJson =
+          res['order'] is Map<String, dynamic> ? res['order'] as Map<String, dynamic> : null;
+      final Map<String, dynamic>? refJson =
+          res['refund'] is Map<String, dynamic> ? res['refund'] as Map<String, dynamic> : null;
+      final String nextRefStatus = (res['refundStatus'] ?? refJson?['tracking_status'] ?? '').toString();
+      final String nextRefId = (refJson?['transaction_reference'] ??
+              refJson?['refund_arn'] ??
+              refJson?['gateway_refund_id'] ??
+              '')
+          .toString();
+      final double nextRefAmt = (refJson?['refund_amount'] as num?)?.toDouble() ?? 0.0;
+      final String nextPayStatus = (ordJson?['payment_status'] ?? '').toString();
+
+      final int refreshIdx = _orders.indexWhere((o) => o.id == orderId);
+      if (refreshIdx != -1) {
+        final old = _orders[refreshIdx];
+        _orders[refreshIdx] = old.copyWith(
+          status: 'cancelled',
+          deliveryTime: 'Cancelled',
+          paymentStatus: nextPayStatus.isNotEmpty ? nextPayStatus : old.paymentStatus,
+          refundStatus: nextRefStatus,
+          refundReference: nextRefId,
+          refundAmount: nextRefAmt > 0 ? nextRefAmt : (nextRefStatus == 'NONE' ? 0.0 : old.totalAmount),
+        );
+      }
+      if (nextRefStatus == 'REFUND_SUCCESS' &&
+          (ordJson?['payment_method']?.toString().toUpperCase() == 'WALLET')) {
+        await fetchWalletData();
+      }
+      notifyListeners();
+      return res;
+    } finally {
+      _cancellingOrderIds.remove(orderId);
+      notifyListeners();
+    }
+  }
+
+  Future<Map<String, dynamic>> refreshOrderRefundStatus(
+    String orderId, {
+    http.Client? httpClient,
+  }) async {
+    final res = await CashfreeService().fetchOrderRefundStatus(
+      orderId: orderId,
+      httpClient: httpClient,
+    );
+    final Map<String, dynamic>? ordJson =
+        res['order'] is Map<String, dynamic> ? res['order'] as Map<String, dynamic> : null;
+    final Map<String, dynamic>? refJson =
+        res['refund'] is Map<String, dynamic> ? res['refund'] as Map<String, dynamic> : null;
+    final String nextRefStatus = (res['refundStatus'] ?? refJson?['tracking_status'] ?? '').toString();
+    final String nextRefId = (res['refundReference'] ??
+            refJson?['transaction_reference'] ??
+            refJson?['refund_arn'] ??
+            refJson?['gateway_refund_id'] ??
+            '')
+        .toString();
+    final double nextRefAmt = (refJson?['refund_amount'] as num?)?.toDouble() ?? 0.0;
+    final String nextPayStatus = (ordJson?['payment_status'] ?? '').toString();
+
+    final int idx = _orders.indexWhere((o) => o.id == orderId);
+    if (idx != -1) {
+      final old = _orders[idx];
+      _orders[idx] = old.copyWith(
+        paymentStatus: nextPayStatus.isNotEmpty ? nextPayStatus : old.paymentStatus,
+        refundStatus: nextRefStatus,
+        refundReference: nextRefId.isNotEmpty ? nextRefId : old.refundReference,
+        refundAmount: nextRefAmt > 0 ? nextRefAmt : old.refundAmount,
+      );
+      notifyListeners();
+    }
+    return res;
+  }
 
   void placeOrder(String paymentMethod, {String? instructions, double? customAmount, String? customOrderId}) {
     if (_cart.isEmpty) return;
@@ -3427,8 +3537,8 @@ class AppState extends ChangeNotifier {
         mobile: uid,
         addressLine: _userCurrentLocation,
         landmark: '',
-        city: 'Darbhanga',
-        pinCode: '846004',
+        city: '',
+        pinCode: '',
         isSelected: true,
       );
       addAddress(fallbackAddress);
@@ -3449,12 +3559,8 @@ class AppState extends ChangeNotifier {
     final index = _orders.indexWhere((o) => o.id == orderId);
     if (index != -1) {
       final old = _orders[index];
-      _orders[index] = Order(
-        id: old.id,
-        date: old.date,
+      _orders[index] = old.copyWith(
         status: newStatus,
-        items: old.items,
-        totalAmount: old.totalAmount,
         deliveryTime: newStatus == 'delivered'
             ? 'Delivered'
             : newStatus == 'cancelled'

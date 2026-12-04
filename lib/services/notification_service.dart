@@ -1,7 +1,9 @@
+import 'dart:async';
 import 'dart:convert';
 import 'package:firebase_core/firebase_core.dart';
 import 'package:firebase_messaging/firebase_messaging.dart';
 import 'package:flutter/foundation.dart';
+import 'package:flutter/widgets.dart';
 import 'package:flutter_local_notifications/flutter_local_notifications.dart';
 import 'supabase_service.dart';
 
@@ -22,6 +24,7 @@ class NotificationService {
   final FirebaseMessaging _fcm = FirebaseMessaging.instance;
   final FlutterLocalNotificationsPlugin _localNotifications =
       FlutterLocalNotificationsPlugin();
+  StreamSubscription<String>? _tokenRefreshSub;
 
   static const AndroidNotificationChannel _channel = AndroidNotificationChannel(
     'sabzee_orders_channel',
@@ -95,7 +98,11 @@ class NotificationService {
     // 7. Handle notification click when app was launched from terminated state
     final RemoteMessage? initialMessage = await _fcm.getInitialMessage();
     if (initialMessage != null && onNotificationTap != null) {
-      onNotificationTap(initialMessage.data);
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        Future.delayed(const Duration(milliseconds: 600), () {
+          onNotificationTap(initialMessage.data);
+        });
+      });
     }
 
     // 8. Log FCM Device Token for easy testing in Firebase Console
@@ -106,12 +113,14 @@ class NotificationService {
   Future<void> _showLocalNotification(RemoteMessage message) async {
     final notification = message.notification;
     final android = message.notification?.android;
+    final title = notification?.title ?? message.data['title']?.toString();
+    final body = notification?.body ?? message.data['body']?.toString() ?? '';
 
-    if (notification != null && !kIsWeb) {
+    if ((title != null || body.isNotEmpty) && !kIsWeb) {
       await _localNotifications.show(
-        notification.hashCode,
-        notification.title ?? 'SabzeeWala',
-        notification.body ?? '',
+        notification?.hashCode ?? message.messageId?.hashCode ?? DateTime.now().millisecondsSinceEpoch,
+        title ?? 'SabzeeWala',
+        body,
         NotificationDetails(
           android: AndroidNotificationDetails(
             _channel.id,
@@ -120,6 +129,7 @@ class NotificationService {
             importance: Importance.high,
             priority: Priority.high,
             icon: android?.smallIcon ?? '@mipmap/launcher_icon',
+            styleInformation: BigTextStyleInformation(body),
           ),
           iOS: const DarwinNotificationDetails(),
         ),
@@ -145,32 +155,46 @@ class NotificationService {
     }
   }
 
+  /// Updates users.fcm_token matching either id or 10-digit mobile
+  Future<void> _persistTokenToSupabase(String userIdentifier, String token) async {
+    final client = SupabaseService().client;
+    if (client == null || token.isEmpty || userIdentifier.trim().isEmpty) return;
+
+    final payload = {
+      'fcm_token': token,
+      'last_active_time': DateTime.now().toIso8601String(),
+    };
+
+    final updatedById = await client
+        .from('users')
+        .update(payload)
+        .eq('id', userIdentifier)
+        .select('id');
+
+    if ((updatedById as List).isEmpty) {
+      final digits = userIdentifier.replaceAll(RegExp(r'\D'), '');
+      final last10 = digits.length >= 10 ? digits.substring(digits.length - 10) : digits;
+      if (last10.isNotEmpty) {
+        await client.from('users').update(payload).eq('mobile', last10);
+      }
+    }
+  }
+
   /// Syncs FCM Token with the Supabase users table for targeted push alerts
   Future<void> syncTokenWithSupabase(String userMobile) async {
     try {
       final String? token = await _fcm.getToken();
       if (token != null && token.isNotEmpty) {
-        final client = SupabaseService().client;
-        if (client != null) {
-          await client.from('users').update({
-            'fcm_token': token,
-            'last_active_time': DateTime.now().toIso8601String(),
-          }).eq('id', userMobile);
-          if (kDebugMode) {
-            print('FCM Token successfully synced to Supabase for $userMobile');
-          }
+        await _persistTokenToSupabase(userMobile, token);
+        if (kDebugMode) {
+          print('FCM Token successfully synced to Supabase for $userMobile');
         }
       }
 
-      // Automatically sync updated token on token rotation
-      _fcm.onTokenRefresh.listen((newToken) async {
-        final client = SupabaseService().client;
-        if (client != null) {
-          await client.from('users').update({
-            'fcm_token': newToken,
-            'last_active_time': DateTime.now().toIso8601String(),
-          }).eq('id', userMobile);
-        }
+      // Replace any previous listener so multiple calls do not leak subscriptions
+      await _tokenRefreshSub?.cancel();
+      _tokenRefreshSub = _fcm.onTokenRefresh.listen((newToken) async {
+        await _persistTokenToSupabase(userMobile, newToken);
       });
     } catch (e) {
       if (kDebugMode) print('Failed to sync FCM token with Supabase: $e');
