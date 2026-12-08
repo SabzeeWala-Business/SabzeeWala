@@ -2,6 +2,7 @@ import 'dart:convert';
 import 'package:flutter/foundation.dart';
 import 'package:http/http.dart' as http;
 import 'package:shared_preferences/shared_preferences.dart';
+import 'package:url_launcher/url_launcher.dart';
 import 'package:flutter_cashfree_pg_sdk/api/cfpaymentgateway/cfpaymentgatewayservice.dart';
 import 'package:flutter_cashfree_pg_sdk/api/cfsession/cfsession.dart';
 import 'package:flutter_cashfree_pg_sdk/api/cftheme/cftheme.dart';
@@ -31,6 +32,7 @@ class OrderPaymentVerificationResult {
   final double? verifiedAmount;
   final String message;
   final bool isTransientError;
+  final int? paymentsCount;
 
   const OrderPaymentVerificationResult({
     required this.status,
@@ -39,6 +41,7 @@ class OrderPaymentVerificationResult {
     this.verifiedAmount,
     required this.message,
     this.isTransientError = false,
+    this.paymentsCount,
   });
 }
 
@@ -54,15 +57,22 @@ class CashfreeService {
   PaymentSuccessCallback? _onSuccess;
   PaymentFailureCallback? _onFailure;
   String? _activeOrderId;
+  String? _activePaymentSessionId;
+  CFEnvironment? _activeEnvironment;
+  bool _hostedFallbackTriggeredForOrder = false;
   String? _lastErrorCode;
   String? _lastErrorMessage;
   CFSession? _lastSession;
 
   String? get lastErrorCode => _lastErrorCode;
   String? get lastErrorMessage => _lastErrorMessage;
+  bool get launchedHostedFallback => _hostedFallbackTriggeredForOrder;
 
   @visibleForTesting
   http.Client? testHttpClient;
+
+  @visibleForTesting
+  Future<bool> Function(Uri uri)? testLaunchUrlHandler;
 
   @visibleForTesting
   Duration? testVerifyRetryDelay;
@@ -120,42 +130,69 @@ class CashfreeService {
     _onSuccess?.call(orderId);
   }
 
-  void _onErrorCallback(CFErrorResponse errorResponse, String orderId) {
-    debugPrint(
-      '[Cashfree Error]: Code: ${errorResponse.getCode()}, Message: ${errorResponse.getMessage()}',
+  Future<bool> _launchHostedWebCheckout({
+    required String orderId,
+    required String paymentSessionId,
+    required CFEnvironment environment,
+  }) async {
+    final String activeBackend = (cloudBackendUrl ?? backendBaseUrl).replaceAll(RegExp(r'/+$'), '');
+    if (activeBackend.isEmpty || orderId.isEmpty || paymentSessionId.isEmpty) {
+      return false;
+    }
+    final String mode = environment == CFEnvironment.SANDBOX ? 'SANDBOX' : 'PRODUCTION';
+    final Uri uri = Uri.parse('$activeBackend/api/cashfree/checkout').replace(
+      queryParameters: {
+        'session_id': paymentSessionId,
+        'order_id': orderId,
+        'mode': mode,
+      },
     );
+    try {
+      if (testLaunchUrlHandler != null) {
+        return await testLaunchUrlHandler!(uri);
+      }
+      final launchedInApp = await launchUrl(uri, mode: LaunchMode.inAppBrowserView);
+      if (launchedInApp) return true;
+      return await launchUrl(uri, mode: LaunchMode.externalApplication);
+    } catch (e) {
+      debugPrint('[Cashfree Hosted Fallback Error]: $e');
+      return false;
+    }
+  }
 
-    // If sideloaded/USB debug causes installer_package_not_approved, automatically fallback to Web Checkout
-    if (errorResponse.getCode() == 'installer_package_not_approved' && _lastSession != null) {
-      debugPrint('[Cashfree] Sideloaded APK detected. Auto-falling back to Cashfree Web Checkout...');
-      try {
-        final session = _lastSession!;
+  void _onErrorCallback(CFErrorResponse errorResponse, String orderId) async {
+    final String? code = errorResponse.getCode();
+    final String? message = errorResponse.getMessage();
+    debugPrint('[Cashfree Error]: Code: $code, Message: $message');
+
+    // If sideloaded APK causes installer_package_not_approved, switch once to official Cashfree JS hosted checkout
+    final bool isInstallerBlocked =
+        code == 'installer_package_not_approved' ||
+        (message ?? '').toLowerCase().contains('installer');
+    if (isInstallerBlocked &&
+        !_hostedFallbackTriggeredForOrder &&
+        _activePaymentSessionId != null &&
+        _activeEnvironment != null) {
+      final String targetOrderId = orderId.isNotEmpty ? orderId : (_activeOrderId ?? '');
+      if (targetOrderId.isNotEmpty) {
+        _hostedFallbackTriggeredForOrder = true;
         _lastSession = null;
-        final theme = CFThemeBuilder()
-            .setNavigationBarBackgroundColorColor('#2E7D32')
-            .setNavigationBarTextColor('#FFFFFF')
-            .setButtonBackgroundColor('#2E7D32')
-            .setButtonTextColor('#FFFFFF')
-            .setPrimaryFont('Roboto')
-            .setSecondaryFont('Roboto')
-            .build();
-
-        final payment = CFWebCheckoutPaymentBuilder()
-            .setSession(session)
-            .setTheme(theme)
-            .build();
-
-        _cfPaymentGatewayService.doPayment(payment);
-        return;
-      } catch (e) {
-        debugPrint('[Cashfree Web Checkout Fallback Error]: $e');
+        debugPrint('[Cashfree] Installer check blocked native SDK ($code). Opening Hosted Web Checkout...');
+        final opened = await _launchHostedWebCheckout(
+          orderId: targetOrderId,
+          paymentSessionId: _activePaymentSessionId!,
+          environment: _activeEnvironment!,
+        );
+        if (opened) {
+          return; // AppLifecycleState.resumed will verify payment status cleanly when Custom Tab returns
+        }
       }
     }
 
-    _lastErrorCode = errorResponse.getCode();
-    _lastErrorMessage = errorResponse.getMessage();
+    _lastErrorCode = code;
+    _lastErrorMessage = message;
     _onFailure?.call(
-      errorResponse.getMessage() ?? 'Payment failed or cancelled',
+      message ?? 'Payment failed or cancelled',
       orderId.isNotEmpty ? orderId : _activeOrderId,
     );
   }
@@ -594,7 +631,17 @@ class CashfreeService {
         hint.contains('back')) {
       return PaymentVerificationStatus.cancelled;
     }
-    if (hint.contains('fail') || hint.contains('declin') || hint.contains('insufficient') || hint.contains('error')) {
+    if (hint.contains('fail') ||
+        hint.contains('declin') ||
+        hint.contains('insufficient') ||
+        hint.contains('error') ||
+        hint.contains('not_approved') ||
+        hint.contains('installer') ||
+        hint.contains('not_allowed') ||
+        hint.contains('invalid') ||
+        hint.contains('blocked') ||
+        hint.contains('unauthor') ||
+        hint.contains('forbidden')) {
       return PaymentVerificationStatus.failed;
     }
 
@@ -621,6 +668,7 @@ class CashfreeService {
     String lastRawStatus = 'UNKNOWN';
     String lastMessage = 'Unable to confirm payment status yet.';
     double? lastAmount;
+    int? lastPaymentsCount;
 
     try {
       if (activeBackend.isNotEmpty) {
@@ -653,6 +701,9 @@ class CashfreeService {
               final String rawStatus = (body['orderStatus'] ?? gwData['order_status'] ?? 'ACTIVE').toString().toUpperCase();
               final String? latestPayStatus = body['paymentStatus']?.toString().trim().toUpperCase();
               final String? failureReason = body['failureReason']?.toString().trim();
+              final int? payCount = body['paymentsCount'] is num
+                  ? (body['paymentsCount'] as num).toInt()
+                  : null;
               final bool gwPaid = body['isPaid'] == true ||
                   rawStatus == 'PAID' ||
                   latestPayStatus == 'SUCCESS';
@@ -660,6 +711,7 @@ class CashfreeService {
 
               lastRawStatus = rawStatus;
               lastAmount = amt;
+              if (payCount != null) lastPaymentsCount = payCount;
 
               final classified = classifyGatewayOutcome(
                 gatewayOrderStatus: rawStatus,
@@ -677,6 +729,7 @@ class CashfreeService {
                   rawGatewayStatus: rawStatus,
                   verifiedAmount: amt,
                   message: 'Payment verified by gateway.',
+                  paymentsCount: payCount,
                 );
               }
 
@@ -696,6 +749,7 @@ class CashfreeService {
                       : classified == PaymentVerificationStatus.cancelled
                           ? 'Payment was cancelled before completion.'
                           : failMsg,
+                  paymentsCount: payCount,
                 );
               }
 
@@ -711,6 +765,7 @@ class CashfreeService {
                 rawGatewayStatus: rawStatus,
                 verifiedAmount: amt,
                 message: 'Payment confirmation is pending from your bank/UPI app.',
+                paymentsCount: payCount,
               );
             }
 
@@ -797,6 +852,7 @@ class CashfreeService {
         verifiedAmount: lastAmount,
         message: lastMessage,
         isTransientError: hadTransientError,
+        paymentsCount: lastPaymentsCount,
       );
     } finally {
       if (shouldCloseClient) {
@@ -885,6 +941,9 @@ class CashfreeService {
   }) async {
     init();
     _activeOrderId = orderId;
+    _activePaymentSessionId = paymentSessionId;
+    _activeEnvironment = environment;
+    _hostedFallbackTriggeredForOrder = false;
     _lastErrorCode = null;
     _lastErrorMessage = null;
     _onSuccess = onSuccess;

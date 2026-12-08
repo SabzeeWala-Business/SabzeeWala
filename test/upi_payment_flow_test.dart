@@ -648,5 +648,60 @@ void main() {
       expect(find.text('Payment Pending Verification'), findsOneWidget);
       expect(find.textContaining('SW9999888877'), findsOneWidget);
     });
+
+    test('Scenario 17: classifyGatewayOutcome maps installer_package_not_approved and SDK restriction codes to failed (never pending)', () {
+      for (final code in ['installer_package_not_approved', 'not_allowed', 'invalid_request']) {
+        final res = CashfreeService.classifyGatewayOutcome(
+          gatewayOrderStatus: 'ACTIVE',
+          gatewayIsPaid: false,
+          sdkHintCode: code,
+          sdkHintMessage: 'Installation source blocked',
+        );
+        expect(res, PaymentVerificationStatus.failed);
+      }
+    });
+
+    testWidgets('Scenario 18: ACTIVE order with paymentsCount 0 exits endless pending cleanly after 3 auto-polls', (tester) async {
+      final appState = await createSeededAppState(tester);
+      final cf = CashfreeService();
+      cf.testVerifyRetryDelay = Duration.zero;
+      cf.testCreateOrderSessionHandler = ({required orderId, required orderAmount, required customerPhone, customerName, customerEmail}) async => {
+        'paymentSessionId': 'sess_nopay_1',
+        'orderId': orderId,
+        'environment': 'SANDBOX',
+      };
+      cf.testHttpClient = MockClient((_) async => http.Response(
+        jsonEncode({
+          'success': true,
+          'orderStatus': 'ACTIVE',
+          'isPaid': false,
+          'paymentsCount': 0,
+          'data': {'order_status': 'ACTIVE', 'order_amount': 142},
+        }),
+        200,
+      ));
+      cf.testStartCheckoutHandler = ({required orderId, required paymentSessionId, required environment, required paymentMethod, upiAppPackage, required onSuccess, required onFailure}) async {};
+
+      await openCheckoutAndUpiSheet(tester, appState);
+      await tester.tap(find.text('Google Pay'));
+      await tester.pump();
+      await tester.pump();
+
+      tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+      await tester.pump(const Duration(milliseconds: 800));
+      await tester.pump(const Duration(milliseconds: 400));
+      expect(find.text('Payment Pending Verification'), findsOneWidget);
+
+      // Advance 3 x 4s auto-polls with paymentsCount == 0
+      for (int i = 0; i < 3; i++) {
+        await tester.pump(const Duration(seconds: 4));
+        await tester.pump(const Duration(milliseconds: 200));
+      }
+
+      expect(find.text('Payment Not Completed'), findsOneWidget);
+      expect(find.text('Retry Payment'), findsOneWidget);
+      expect(appState.orders, isEmpty);
+      expect(appState.cartCount, 3);
+    });
   });
 }

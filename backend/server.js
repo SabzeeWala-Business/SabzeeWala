@@ -4155,6 +4155,130 @@ app.get('/api/health', (_req, res) => {
   });
 });
 
+/**
+ * GET /api/cashfree/checkout
+ * Official Cashfree JS v3 hosted checkout bridge for builds where Play Store native SDK
+ * installer check blocks sideloaded APKs (supports UPI apps, Cards, NetBanking, Wallets).
+ */
+app.get('/api/cashfree/checkout', (req, res) => {
+  const rawSession = String(req.query.session_id || '').trim();
+  const rawOrderId = String(req.query.order_id || '').trim();
+  const rawMode = String(req.query.mode || CASHFREE_ENV || 'PRODUCTION').trim().toUpperCase();
+
+  if (!rawSession || !/^[A-Za-z0-9_-]{8,300}$/.test(rawSession) || !rawOrderId || !/^[A-Za-z0-9_-]{4,64}$/.test(rawOrderId)) {
+    return res.status(400).send('Invalid payment session parameters.');
+  }
+
+  const cfMode = rawMode === 'SANDBOX' ? 'sandbox' : 'production';
+  const safeSessionJson = JSON.stringify(rawSession);
+  const safeOrderIdJson = JSON.stringify(rawOrderId);
+  const safeModeJson = JSON.stringify(cfMode);
+  const safeOrderText = rawOrderId.replace(/[<>&"']/g, '');
+
+  res.setHeader('Content-Type', 'text/html; charset=utf-8');
+  res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate');
+  return res.send(`<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>SabzeeWala Secure Checkout</title>
+  <script src="https://sdk.cashfree.com/js/v3/cashfree.js"></script>
+  <style>
+    body { margin: 0; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; background: #f6faf6; color: #1b281c; display: flex; min-height: 100vh; align-items: center; justify-content: center; padding: 20px; box-sizing: border-box; }
+    .card { width: 100%; max-width: 400px; background: #fff; border-radius: 18px; padding: 24px; box-shadow: 0 8px 24px rgba(0,0,0,.08); text-align: center; }
+    .title { font-size: 18px; font-weight: 800; color: #1b5e20; margin: 0 0 8px; }
+    .sub { font-size: 13px; color: #546e55; margin: 0 0 18px; line-height: 1.45; }
+    .btn { display: block; width: 100%; border: 0; border-radius: 12px; padding: 14px 16px; font-size: 15px; font-weight: 700; cursor: pointer; text-decoration: none; box-sizing: border-box; }
+    .btn-primary { background: #2e7d32; color: #fff; margin-bottom: 10px; }
+    .btn-outline { background: #f1f8e9; color: #1b5e20; }
+    .order-tag { font-size: 11px; color: #687c69; margin-bottom: 14px; font-weight: 600; }
+  </style>
+</head>
+<body>
+  <div class="card">
+    <h1 class="title">Cashfree Secure Checkout</h1>
+    <div class="order-tag">Order Ref: ${safeOrderText}</div>
+    <p id="statusMsg" class="sub">Opening secure UPI / Card payment sheet...</p>
+    <button id="payBtn" class="btn btn-primary" type="button">Continue Payment</button>
+    <a id="returnBtn" class="btn btn-outline" href="sabzeewala://payment-return?order_id=${encodeURIComponent(rawOrderId)}">Return to SabzeeWala App</a>
+  </div>
+  <script>
+    (function () {
+      var sessionId = ${safeSessionJson};
+      var orderId = ${safeOrderIdJson};
+      var cfMode = ${safeModeJson};
+      var appDeepLink = "sabzeewala://payment-return?order_id=" + encodeURIComponent(orderId);
+      var statusEl = document.getElementById("statusMsg");
+      var launched = false;
+
+      function bounceToApp() {
+        try { window.location.href = appDeepLink; } catch (_) {}
+      }
+
+      async function launchCheckout() {
+        if (launched) return;
+        launched = true;
+        try {
+          if (typeof Cashfree !== "function") {
+            statusEl.textContent = "Unable to load Cashfree script. Tap Continue Payment or check internet.";
+            launched = false;
+            return;
+          }
+          var cashfree = Cashfree({ mode: cfMode });
+          statusEl.textContent = "Complete your payment in the popup, then return to SabzeeWala.";
+          var result = await cashfree.checkout({
+            paymentSessionId: sessionId,
+            redirectTarget: "_modal"
+          });
+          if (result && result.error) {
+            statusEl.textContent = result.error.message || "Payment was not completed. Returning to app...";
+          } else {
+            statusEl.textContent = "Confirming transaction status with server...";
+          }
+          try {
+            await fetch("/api/cashfree/order-status/" + encodeURIComponent(orderId));
+          } catch (_) {}
+          setTimeout(bounceToApp, 450);
+        } catch (err) {
+          launched = false;
+          statusEl.textContent = (err && err.message) ? err.message : "Could not open Cashfree popup. Tap Continue Payment.";
+        }
+      }
+
+      document.getElementById("payBtn").addEventListener("click", function () {
+        launched = false;
+        launchCheckout();
+      });
+      setTimeout(launchCheckout, 150);
+    })();
+  </script>
+</body>
+</html>`);
+});
+
+/**
+ * GET /api/cashfree/return
+ * Clean redirect landing page back into the mobile app via deep link.
+ */
+app.get('/api/cashfree/return', async (req, res) => {
+  const rawOrderId = String(req.query.order_id || '').trim();
+  const safeOrderText = rawOrderId.replace(/[<>&"']/g, '');
+  const deepLink = rawOrderId
+    ? `sabzeewala://payment-return?order_id=${encodeURIComponent(rawOrderId)}`
+    : 'sabzeewala://payment-return';
+  res.setHeader('Content-Type', 'text/html; charset=utf-8');
+  return res.send(`<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8" /><meta name="viewport" content="width=device-width,initial-scale=1" />
+<title>Returning to SabzeeWala</title></head>
+<body style="font-family:sans-serif;text-align:center;padding:40px 20px;background:#f6faf6;">
+  <h2 style="color:#1b5e20;">Returning to SabzeeWala...</h2>
+  <p style="color:#555;">Order ${safeOrderText || ''}</p>
+  <a href="${deepLink}" style="display:inline-block;padding:12px 22px;background:#2e7d32;color:#fff;border-radius:10px;text-decoration:none;font-weight:700;">Open SabzeeWala App</a>
+  <script>setTimeout(function(){ window.location.href = ${JSON.stringify(deepLink)}; }, 200);</script>
+</body></html>`);
+});
+
 app.listen(PORT, () => {
   console.log(`Sabzee Auth Backend is running on port ${PORT}`);
   console.log(

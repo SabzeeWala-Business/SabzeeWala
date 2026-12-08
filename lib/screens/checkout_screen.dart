@@ -2283,7 +2283,25 @@ class _CashfreePaymentSheetState extends State<_CashfreePaymentSheet>
             );
             return;
           }
-          final bool canAutoPoll = _pendingPollCount < _maxPendingPolls;
+          final int maxPollsForOutcome =
+              verification.paymentsCount == 0 ? 3 : _maxPendingPolls;
+          if (fromPendingAutoPoll &&
+              verification.paymentsCount == 0 &&
+              _pendingPollCount >= 3) {
+            _pendingPollTimer?.cancel();
+            unawaited(widget.appState.abandonPendingOnlineOrder(orderId));
+            setState(() {
+              _activeOrderId = null;
+              _paymentSessionId = null;
+              _environment = null;
+              _stage = _PaymentSheetStage.cancelled;
+              _statusText = 'Payment Not Completed';
+              _detailMessage =
+                  'No payment transaction was received by Cashfree. Tap Retry Payment to pay again — your cart items are safe.';
+            });
+            return;
+          }
+          final bool canAutoPoll = _pendingPollCount < maxPollsForOutcome;
           setState(() {
             _stage = _PaymentSheetStage.pending;
             _statusText = 'Payment Pending Verification';
