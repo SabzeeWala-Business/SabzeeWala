@@ -371,9 +371,9 @@ export default function ReportsPage() {
     const today = startOfDay();
     const todayOrders = orders.filter(o => new Date(o.created_at) >= today);
     
-    const packing = todayOrders.filter(o => o.order_status === 'packed' || o.order_status === 'ready').length;
-    const shipping = todayOrders.filter(o => o.order_status === 'shipped').length;
-    const delivered = todayOrders.filter(o => o.order_status === 'delivered').length;
+    const packing = todayOrders.filter(o => ['packing', 'packed', 'ready'].includes(String(o.order_status || '').toLowerCase())).length;
+    const shipping = todayOrders.filter(o => ['out_for_delivery', 'shipped'].includes(String(o.order_status || '').toLowerCase())).length;
+    const delivered = todayOrders.filter(o => String(o.order_status || '').toLowerCase() === 'delivered').length;
 
     const outOfStockVariants = variants.filter(v => v.stock_total != null && v.stock_total <= 5).map(v => ({
       name: `${v.products?.name || 'Item'} (${v.weight}${v.unit})`,
@@ -547,7 +547,7 @@ export default function ReportsPage() {
   };
 
   const exportRefunds = () => {
-    const refundedOrders = orders.filter(o => String(o.order_status).toLowerCase() === 'refunded');
+    const refundedOrders = orders.filter(o => ['refunded', 'partially_refunded'].includes(String(o.payment_status).toLowerCase()));
     const rows = [
       ['Order ID', 'Refund Date', 'Amount Refunded', 'Payment Method'],
       ...refundedOrders.map(o => [

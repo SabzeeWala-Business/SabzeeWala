@@ -122,11 +122,12 @@ class _CategoryScreenState extends State<CategoryScreen>
         final subCatIds = matchingSubCats.map((s) => s.id).toSet();
         displayedProducts = displayedProducts.where((p) => !subCatIds.contains(p.subCategoryId)).toList();
       } else {
-        final subCatObj = matchingSubCats.firstWhere(
+        final matching = matchingSubCats.where(
           (s) => s.name.toLowerCase() == selectedSubName.toLowerCase(),
-          orElse: () => matchingSubCats.first,
         );
-        displayedProducts = displayedProducts.where((p) => p.subCategoryId == subCatObj.id).toList();
+        if (matching.isNotEmpty) {
+          displayedProducts = displayedProducts.where((p) => p.subCategoryId == matching.first.id).toList();
+        }
       }
     }
 
@@ -565,7 +566,7 @@ class _CategoryScreenState extends State<CategoryScreen>
                                                 ),
                                               ),
                                             ),
-                                          if (!appState.isProductInStock(product.id))
+                                          if (!inStock)
                                             Positioned.fill(
                                               child: Container(
                                                 decoration: BoxDecoration(

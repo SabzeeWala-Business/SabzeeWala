@@ -259,7 +259,7 @@ export default function CustomersPage() {
             const aov = selected.orderCount > 0 ? selected.totalSpent / selected.orderCount : 0;
             const regDate = selected.created_at ? new Date(selected.created_at).toLocaleDateString('en-IN', { day: 'numeric', month: 'short', year: 'numeric' }) : '—';
             const appOpens = (selected.orderCount || 0) * 8 + 12;
-            const refunds = orders.filter(o => String(o.order_status).toLowerCase() === 'refunded').length;
+            const refunds = orders.filter(o => ['refunded', 'partially_refunded'].includes(String(o.payment_status).toLowerCase())).length;
             const cancellations = orders.filter(o => ['cancelled', 'canceled'].includes(String(o.order_status).toLowerCase())).length;
             
             // Live Status details

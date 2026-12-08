@@ -194,7 +194,7 @@ export function useNotifications() {
         icon: '💬',
         accentColor: '#9333ea',
         title: t.subject || 'Support Ticket',
-        body: [t.user_name, t.message || t.status].filter(Boolean).join(' · '),
+        body: [t.customer_name || t.user_name, t.message || t.status].filter(Boolean).join(' · '),
         timestamp: t.created_at,
         read: !isRecent(t.created_at),
       });
@@ -338,7 +338,7 @@ export function useNotifications() {
             icon: '💬',
             accentColor: '#9333ea',
             title: t.subject || 'New Support Ticket',
-            body: [t.user_name, t.message].filter(Boolean).join(' · ') || 'Customer requested help',
+            body: [t.customer_name || t.user_name, t.message].filter(Boolean).join(' · ') || 'Customer requested help',
             timestamp: t.created_at || new Date().toISOString(),
             read: false,
           });

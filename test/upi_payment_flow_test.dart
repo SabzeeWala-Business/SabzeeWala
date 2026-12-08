@@ -506,5 +506,147 @@ void main() {
       expect(appState.orders.length, 1);
       expect(find.byType(OrderConfirmationScreen), findsOneWidget);
     });
+
+    testWidgets('Scenario 14: ACTIVE Cashfree order with FAILED paymentStatus classifies as FAILED (not stuck pending)', (tester) async {
+      final appState = await createSeededAppState(tester);
+      final cf = CashfreeService();
+      cf.testVerifyRetryDelay = Duration.zero;
+      cf.testCreateOrderSessionHandler = ({required orderId, required orderAmount, required customerPhone, customerName, customerEmail}) async => {
+        'paymentSessionId': 'sess_fail_pay_1',
+        'orderId': orderId,
+        'environment': 'SANDBOX',
+      };
+      cf.testHttpClient = MockClient((_) async => http.Response(
+        jsonEncode({
+          'success': true,
+          'orderStatus': 'ACTIVE',
+          'isPaid': false,
+          'paymentStatus': 'FAILED',
+          'failureReason': 'Insufficient funds in UPI account',
+          'data': {'order_status': 'ACTIVE', 'order_amount': 140},
+        }),
+        200,
+      ));
+      cf.testStartCheckoutHandler = ({required orderId, required paymentSessionId, required environment, required paymentMethod, upiAppPackage, required onSuccess, required onFailure}) async {};
+
+      await openCheckoutAndUpiSheet(tester, appState);
+      await tester.tap(find.text('PhonePe'));
+      await tester.pump();
+      await tester.pump();
+
+      tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+      await tester.pump(const Duration(milliseconds: 800));
+      await tester.pump(const Duration(milliseconds: 400));
+
+      expect(find.text('Payment Failed'), findsOneWidget);
+      expect(find.textContaining('Insufficient funds'), findsOneWidget);
+      expect(appState.orders, isEmpty);
+      expect(appState.cartCount, 3);
+    });
+
+    testWidgets('Scenario 15: Controlled auto-polling recovers delayed pending UPI settlement without manual refresh', (tester) async {
+      final appState = await createSeededAppState(tester);
+      final cf = CashfreeService();
+      cf.testVerifyRetryDelay = Duration.zero;
+      bool gatewayPaid = false;
+
+      cf.testCreateOrderSessionHandler = ({required orderId, required orderAmount, required customerPhone, customerName, customerEmail}) async => {
+        'paymentSessionId': 'sess_autopoll_1',
+        'orderId': orderId,
+        'environment': 'SANDBOX',
+      };
+      cf.testHttpClient = MockClient((_) async => http.Response(
+        jsonEncode({
+          'success': true,
+          'orderStatus': gatewayPaid ? 'PAID' : 'ACTIVE',
+          'isPaid': gatewayPaid,
+          'paymentStatus': gatewayPaid ? 'SUCCESS' : 'PENDING',
+          'data': {'order_status': gatewayPaid ? 'PAID' : 'ACTIVE', 'order_amount': 140},
+        }),
+        200,
+      ));
+      cf.testStartCheckoutHandler = ({required orderId, required paymentSessionId, required environment, required paymentMethod, upiAppPackage, required onSuccess, required onFailure}) async {
+        onSuccess(orderId);
+      };
+
+      await openCheckoutAndUpiSheet(tester, appState);
+      await tester.tap(find.text('Google Pay'));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 500));
+
+      expect(find.text('Payment Pending Verification'), findsOneWidget);
+      expect(appState.orders, isEmpty);
+
+      // Flip gateway/webhook state to PAID and advance 4s auto-poll timer without tapping Refresh
+      gatewayPaid = true;
+      await tester.pump(const Duration(seconds: 4));
+      await tester.pump(const Duration(milliseconds: 500));
+      await tester.pump(const Duration(milliseconds: 600));
+
+      expect(find.byType(OrderConfirmationScreen), findsOneWidget);
+      expect(appState.orders.length, 1);
+      expect(appState.cartItems, isEmpty);
+    });
+
+    testWidgets('Scenario 16: Reopening Checkout with unresolved pending payment checks existing order without duplicate session', (tester) async {
+      final appState = await createSeededAppState(tester);
+      final cf = CashfreeService();
+      cf.testVerifyRetryDelay = Duration.zero;
+      int createSessionCount = 0;
+
+      final prefs = await SharedPreferences.getInstance();
+      await prefs.setString(
+        'pending_online_order_recovery',
+        jsonEncode({
+          'orderId': 'SW9999888877',
+          'paymentMethod': 'upi',
+          'amount': 142.0,
+          'instructions': '',
+          'items': [
+            {'product_id': 'veg_tomato_1kg', 'variant_id': 'veg_tomato_1kg', 'quantity': 2, 'selected_unit': '1 kg'},
+            {'product_id': 'veg_onion_1kg', 'variant_id': 'veg_onion_1kg', 'quantity': 1, 'selected_unit': '1 kg'},
+          ],
+          'createdAt': DateTime.now().toIso8601String(),
+        }),
+      );
+
+      cf.testCreateOrderSessionHandler = ({required orderId, required orderAmount, required customerPhone, customerName, customerEmail}) async {
+        createSessionCount++;
+        return {'paymentSessionId': 'sess_should_not_create', 'orderId': orderId, 'environment': 'SANDBOX'};
+      };
+      cf.testHttpClient = MockClient((req) async {
+        expect(req.url.path, '/api/cashfree/order-status/SW9999888877');
+        return http.Response(
+          jsonEncode({
+            'success': true,
+            'orderStatus': 'ACTIVE',
+            'isPaid': false,
+            'data': {'order_status': 'ACTIVE', 'order_amount': 140},
+          }),
+          200,
+        );
+      });
+
+      tester.view.physicalSize = const Size(412, 915);
+      tester.view.devicePixelRatio = 1.0;
+      addTearDown(() => tester.view.resetPhysicalSize());
+
+      await tester.pumpWidget(
+        ChangeNotifierProvider<AppState>.value(
+          value: appState,
+          child: const MaterialApp(home: CheckoutScreen()),
+        ),
+      );
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 200));
+
+      await tester.tap(find.text('Place Order'));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 500));
+
+      expect(createSessionCount, 0);
+      expect(find.text('Payment Pending Verification'), findsOneWidget);
+      expect(find.textContaining('SW9999888877'), findsOneWidget);
+    });
   });
 }

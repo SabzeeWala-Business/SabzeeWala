@@ -159,6 +159,139 @@ void main() {
       await tester.pump();
       expect(phoneField.controller!.text, '9123456789');
     });
+
+    testWidgets('OTP Screen dismisses keyboard on Back when open, pops only when closed, and keeps layout stable',
+        (WidgetTester tester) async {
+      TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+          .setMockMethodCallHandler(
+        const MethodChannel('com.sabzeewala.apps/auth_assist'),
+        (MethodCall call) async => true,
+      );
+
+      final GlobalKey<NavigatorState> navKey = GlobalKey<NavigatorState>();
+      double keyboardBottom = 300.0;
+      late StateSetter outerSetState;
+
+      await tester.pumpWidget(
+        MaterialApp(
+          navigatorKey: navKey,
+          home: StatefulBuilder(
+            builder: (context, setState) {
+              outerSetState = setState;
+              return MediaQuery(
+                data: MediaQueryData(
+                  size: const Size(390, 844),
+                  viewInsets: EdgeInsets.only(bottom: keyboardBottom),
+                ),
+                child: Builder(
+                  builder: (ctx) => Scaffold(
+                    body: ElevatedButton(
+                      onPressed: () => Navigator.push(
+                        ctx,
+                        MaterialPageRoute(builder: (_) => const OtpScreen()),
+                      ),
+                      child: const Text('GoOTP'),
+                    ),
+                  ),
+                ),
+              );
+            },
+          ),
+        ),
+      );
+
+      await tester.tap(find.text('GoOTP'));
+      await tester.pumpAndSettle();
+      expect(find.byType(OtpScreen), findsOneWidget);
+      expect(find.text('Verify your number'), findsOneWidget);
+
+      // Verify Scaffold keeps resizeToAvoidBottomInset = false so keyboard does not shift layout upward
+      final otpScaffold = tester.widget<Scaffold>(find.byType(Scaffold).last);
+      expect(otpScaffold.resizeToAvoidBottomInset, isFalse);
+
+      final headingTopWithKeyboard = tester.getTopLeft(find.text('Verify your number')).dy;
+      expect(headingTopWithKeyboard, greaterThan(100));
+
+      // Back press while keyboard is open must NOT pop OtpScreen; only unfocus/dismiss keyboard
+      await navKey.currentState!.maybePop();
+      await tester.pump();
+      expect(find.byType(OtpScreen), findsOneWidget);
+
+      // Once keyboard closes (viewInsets.bottom == 0), layout remains stable and Back navigates back
+      outerSetState(() => keyboardBottom = 0.0);
+      await tester.pump();
+      final headingTopClosed = tester.getTopLeft(find.text('Verify your number')).dy;
+      expect((headingTopWithKeyboard - headingTopClosed).abs(), lessThanOrEqualTo(1.0));
+
+      await navKey.currentState!.maybePop();
+      await tester.pumpAndSettle();
+      expect(find.byType(OtpScreen), findsNothing);
+    });
+
+    testWidgets('Login Screen keeps BoxFit.cover static background, enlarged input box, and Back dismisses keyboard first',
+        (WidgetTester tester) async {
+      SharedPreferences.setMockInitialValues({});
+      TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+          .setMockMethodCallHandler(
+        const MethodChannel('com.sabzeewala.apps/auth_assist'),
+        (MethodCall call) async => true,
+      );
+
+      double keyboardBottom = 0.0;
+      late StateSetter outerSetState;
+      final GlobalKey<NavigatorState> navKey = GlobalKey<NavigatorState>();
+
+      await tester.pumpWidget(
+        MaterialApp(
+          navigatorKey: navKey,
+          home: StatefulBuilder(
+            builder: (context, setState) {
+              outerSetState = setState;
+              return MediaQuery(
+                data: MediaQueryData(
+                  size: const Size(390, 844),
+                  viewInsets: EdgeInsets.only(bottom: keyboardBottom),
+                ),
+                child: const LoginScreen(),
+              );
+            },
+          ),
+        ),
+      );
+      await tester.pump();
+
+      final bgImage = tester.widget<Image>(find.byType(Image).first);
+      expect(bgImage.fit, BoxFit.cover);
+      final bgTopClosed = tester.getTopLeft(find.byType(Image).first).dy;
+
+      // Mobile input row has comfortable proportion (>= 52dp)
+      final inputContainerFinder = find.ancestor(
+        of: find.byType(TextFormField),
+        matching: find.byType(Container),
+      ).first;
+      expect(tester.getSize(inputContainerFinder).height, greaterThanOrEqualTo(52.0));
+
+      // Open keyboard: background image must stay fixed and Android Back only closes keyboard
+      outerSetState(() => keyboardBottom = 300.0);
+      await tester.pumpAndSettle();
+      final bgTopOpen = tester.getTopLeft(find.byType(Image).first).dy;
+      expect(bgTopOpen, bgTopClosed);
+
+      final popped = await navKey.currentState!.maybePop();
+      expect(popped, isTrue); // Handled internally by PopScope to hide keyboard cleanly
+      expect(find.byType(LoginScreen), findsOneWidget);
+      final popScopeOpen = tester.widget<PopScope>(
+        find.byWidgetPredicate((w) => w is PopScope),
+      );
+      expect(popScopeOpen.canPop, isFalse);
+
+      outerSetState(() => keyboardBottom = 0.0);
+      await tester.pump();
+      final popScopeClosed = tester.widget<PopScope>(
+        find.byWidgetPredicate((w) => w is PopScope),
+      );
+      expect(popScopeClosed.canPop, isTrue);
+    });
   });
 
   group('5. Product Image Caching', () {

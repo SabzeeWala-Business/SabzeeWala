@@ -650,6 +650,9 @@ class _CartScreenState extends State<CartScreen>
                   child: ElevatedButton.icon(
                     onPressed: () {
                       appState.setNavIndex(0); // Switch to Home tab
+                      if (Navigator.canPop(context)) {
+                        Navigator.popUntil(context, (route) => route.isFirst);
+                      }
                     },
                     icon: const Icon(Icons.storefront_rounded, size: 18),
                     label: const Text(
@@ -893,15 +896,31 @@ class _CartScreenState extends State<CartScreen>
                                 ),
                               );
                             } else {
-                              if (appState.cartSubtotal >= 400) {
-                                appState.applyCoupon('BHIM50');
+                              final bool hasActiveBhim50 = appState.coupons.any(
+                                (c) =>
+                                    c.code.toUpperCase() == 'BHIM50' &&
+                                    c.status.toLowerCase() == 'active',
+                              );
+                              if (!hasActiveBhim50) {
                                 ScaffoldMessenger.of(context).showSnackBar(
                                   const SnackBar(
                                     content: Text(
-                                        'BHIM50 coupon applied! ₹50 saved.'),
-                                    backgroundColor: AppColors.primary,
+                                        'BHIM50 offer is currently unavailable.'),
                                   ),
                                 );
+                                return;
+                              }
+                              if (appState.cartSubtotal >= 400) {
+                                appState.applyCoupon('BHIM50');
+                                if (appState.appliedCouponCode == 'BHIM50') {
+                                  ScaffoldMessenger.of(context).showSnackBar(
+                                    const SnackBar(
+                                      content: Text(
+                                          'BHIM50 coupon applied! ₹50 saved.'),
+                                      backgroundColor: AppColors.primary,
+                                    ),
+                                  );
+                                }
                               } else {
                                 ScaffoldMessenger.of(context).showSnackBar(
                                   const SnackBar(
@@ -1111,8 +1130,13 @@ class _CartScreenState extends State<CartScreen>
         return StatefulBuilder(
           builder: (context, setModalState) {
             final DateTime currentNow = DateTime.now().toLocal();
+            final List<DeliveryDateOption> liveDates =
+                DeliverySlotHelper.buildDateOptions(now: currentNow);
+            if (selectedDateIndex >= liveDates.length) {
+              selectedDateIndex = 0;
+            }
             final List<String> slots = DeliverySlotHelper.getSlotsForDate(
-              dates[selectedDateIndex].date,
+              liveDates[selectedDateIndex].date,
               now: currentNow,
             );
             if (slots.isNotEmpty && selectedSlotIndex >= slots.length) {
@@ -1155,7 +1179,7 @@ class _CartScreenState extends State<CartScreen>
                     ),
                     const SizedBox(height: 8),
                     Row(
-                      children: List.generate(dates.length, (idx) {
+                      children: List.generate(liveDates.length, (idx) {
                         final isSelected = selectedDateIndex == idx;
                         return Expanded(
                           child: GestureDetector(
@@ -1182,7 +1206,7 @@ class _CartScreenState extends State<CartScreen>
                               child: Column(
                                 children: [
                                   Text(
-                                    dates[idx].dayLabel,
+                                    liveDates[idx].dayLabel,
                                     style: TextStyle(
                                       fontWeight: FontWeight.w800,
                                       fontSize: 12,
@@ -1193,7 +1217,7 @@ class _CartScreenState extends State<CartScreen>
                                   ),
                                   const SizedBox(height: 2),
                                   Text(
-                                    dates[idx].dateVal,
+                                    liveDates[idx].dateVal,
                                     style: TextStyle(
                                       fontSize: 10.5,
                                       color: isSelected
@@ -1335,9 +1359,17 @@ class _CartScreenState extends State<CartScreen>
                                 : () {
                                     final DateTime confirmNow =
                                         DateTime.now().toLocal();
+                                    final List<DeliveryDateOption> confirmDates =
+                                        DeliverySlotHelper.buildDateOptions(
+                                      now: confirmNow,
+                                    );
+                                    final int safeDateIdx =
+                                        selectedDateIndex < confirmDates.length
+                                            ? selectedDateIndex
+                                            : 0;
                                     final List<String> freshSlots =
                                         DeliverySlotHelper.getSlotsForDate(
-                                      dates[selectedDateIndex].date,
+                                      confirmDates[safeDateIdx].date,
                                       now: confirmNow,
                                     );
                                     if (freshSlots.isEmpty ||
@@ -1349,7 +1381,7 @@ class _CartScreenState extends State<CartScreen>
                                       return;
                                     }
                                     final String chosen =
-                                        '${dates[selectedDateIndex].label}, ${freshSlots[selectedSlotIndex]}';
+                                        '${confirmDates[safeDateIdx].label}, ${freshSlots[selectedSlotIndex]}';
                                     appState.selectDeliverySlot(chosen);
                                     Navigator.pop(context);
                                   },

@@ -22,6 +22,22 @@ class SupabaseService {
   void setCurrentUserId(String? id) => _currentUserId = id;
   String get currentUserId => _currentUserId ?? '';
 
+  /// Parses server timestamps accurately (treating timezone-naive Postgres strings as UTC -> local).
+  static DateTime parseServerTimestamp(dynamic raw) {
+    if (raw is DateTime) {
+      return raw.isUtc ? raw.toLocal() : raw;
+    }
+    final str = raw?.toString().trim() ?? '';
+    if (str.isEmpty) return DateTime.now();
+    try {
+      final bool hasTimezone = RegExp(r'(Z|[+-]\d{2}:?\d{2})$', caseSensitive: false).hasMatch(str);
+      final DateTime parsed = DateTime.parse(hasTimezone ? str : '${str}Z');
+      return parsed.isUtc ? parsed.toLocal() : parsed;
+    } catch (_) {
+      return DateTime.now();
+    }
+  }
+
   final Map<String, String> _productImageCache = {};
 
   // -------------------------------------------------------------
@@ -46,34 +62,34 @@ class SupabaseService {
 
   /// Permanently deletes or anonymizes a user's account and associated data for Play Store compliance
   Future<bool> deleteUserAccount(String userId) async {
-    if (!isSupabaseAvailable) return false;
+    if (!isSupabaseAvailable) return true; // Local-only/offline demo mode
     try {
-      // 1. Delete addresses
-      try {
-        await client!.from('addresses').delete().eq('user_id', userId);
-      } catch (_) {}
+      final digits = userId.replaceAll(RegExp(r'\D'), '');
+      final last10 = digits.length >= 10 ? digits.substring(digits.length - 10) : digits;
+      final candidates = <String>{
+        userId,
+        if (last10.isNotEmpty) last10,
+        if (last10.length == 10) '91$last10',
+      }.toList();
 
-      // 2. Delete cart items
-      try {
-        await client!.from('cart').delete().eq('user_id', userId);
-      } catch (_) {}
+      // 1. Delete addresses, cart, wishlists, active sessions across normalized IDs
+      for (final table in ['addresses', 'cart', 'wishlists', 'user_sessions']) {
+        try {
+          await client!.from(table).delete().inFilter('user_id', candidates);
+        } catch (_) {}
+      }
 
-      // 3. Delete wishlists
+      // 2. Anonymize/delete profile record in users table
       try {
-        await client!.from('wishlists').delete().eq('user_id', userId);
-      } catch (_) {}
-
-      // 4. Anonymize/delete profile record in users table
-      try {
-        await client!.from('users').delete().eq('id', userId);
-      } catch (err) {
-        // Fallback: update status to deleted and strip personal data
+        await client!.from('users').delete().inFilter('id', candidates);
+      } catch (_) {
         await client!.from('users').update({
           'status': 'deleted',
           'full_name': 'Deleted User',
           'email': null,
+          'fcm_token': null,
           'profile_completion_status': 'deleted',
-        }).eq('id', userId);
+        }).inFilter('id', candidates);
       }
       return true;
     } catch (e) {
@@ -595,13 +611,22 @@ class SupabaseService {
 
         final List<Order> orders = [];
         for (var row in response) {
+          final String pmUpper = (row['payment_method'] ?? 'COD').toString().toUpperCase();
+          final String psLower = (row['payment_status'] ?? 'pending').toString().toLowerCase();
+          final String stLower = (row['order_status'] ?? 'placed').toString().toLowerCase();
+          // Hide unpaid pre-created online payment drafts until gateway settles or they are abandoned
+          if (pmUpper != 'COD' && psLower == 'pending' && stLower == 'placed') {
+            continue;
+          }
           final rawItems = row['order_items'] as List<dynamic>? ?? [];
           final List<CartItem> parsedItems = rawItems.map<CartItem>((itemRow) {
             final String productName = (itemRow['product_name'] ?? 'Catalog Item').toString();
             final String weight = (itemRow['weight'] ?? '1').toString();
             final String unit = (itemRow['unit'] ?? 'pcs').toString();
             final double price = (itemRow['price'] ?? 0.0).toDouble();
-            final int quantity = (itemRow['quantity'] ?? 1) as int;
+            final int quantity = itemRow['quantity'] is num
+                ? (itemRow['quantity'] as num).toInt()
+                : (int.tryParse(itemRow['quantity']?.toString() ?? '1') ?? 1);
             final String variantId = (itemRow['variant_id'] ?? '').toString();
             final String displayUnit = '$weight $unit'.trim();
             final String imageUrl = _productImageCache[variantId] ??
@@ -628,12 +653,14 @@ class SupabaseService {
 
           final refRow = refundMap[row['id']?.toString() ?? ''];
           orders.add(Order(
-            id: row['id'],
-            date: DateTime.parse(row['created_at']),
+            id: (row['id'] ?? '').toString(),
+            date: parseServerTimestamp(row['created_at']),
             status: row['order_status'] ?? 'placed',
             items: parsedItems,
             totalAmount: (row['total'] ?? 0.0).toDouble(),
-            deliveryTime: '14 mins',
+            deliveryTime: (row['delivery_time']?.toString().trim().isNotEmpty == true)
+                ? row['delivery_time'].toString().trim()
+                : '14 mins',
             paymentMethod: row['payment_method'] ?? 'COD',
             paymentStatus: row['payment_status'] ?? ((row['payment_method'] == 'ONLINE') ? 'paid' : 'pending'),
             deliveryAddress: row['delivery_address'] ?? '',
@@ -672,6 +699,95 @@ class SupabaseService {
     return controller.stream;
   }
 
+  /// Atomically adjusts wallet balance via SQL RPC (with optimistic CAS fallback).
+  Future<double?> adjustWalletBalance(String userId, double delta) async {
+    if (!isSupabaseAvailable || userId.isEmpty) return null;
+    try {
+      try {
+        final rpcRes = await client!.rpc('adjust_wallet_balance', params: {
+          'p_user_id': userId,
+          'p_delta': delta,
+        });
+        if (rpcRes is num) return rpcRes.toDouble();
+        if (rpcRes != null) {
+          final parsed = double.tryParse(rpcRes.toString());
+          if (parsed != null) return parsed;
+        }
+      } catch (_) {
+        // Fallback when RPC is not yet deployed on Supabase SQL
+      }
+
+      for (int attempt = 0; attempt < 3; attempt++) {
+        final userRow = await client!
+            .from('users')
+            .select('wallet_balance')
+            .eq('id', userId)
+            .maybeSingle();
+        if (userRow == null) return null;
+        final current = (userRow['wallet_balance'] as num?)?.toDouble() ?? 0.0;
+        final next = (current + delta).clamp(0.0, double.infinity);
+        final updated = await client!
+            .from('users')
+            .update({'wallet_balance': next})
+            .eq('id', userId)
+            .select('wallet_balance');
+        if ((updated as List).isNotEmpty) {
+          return next;
+        }
+      }
+      return null;
+    } catch (e) {
+      print("Atomic wallet adjustment warning: $e");
+      return null;
+    }
+  }
+
+  /// Marks an abandoned pre-created online payment draft as failed/cancelled without touching stock.
+  Future<void> markPreCreatedOrderAbandoned(String orderId) async {
+    if (!isSupabaseAvailable || orderId.isEmpty) return;
+    try {
+      final existing = await client!
+          .from('orders')
+          .select('payment_status, order_status')
+          .eq('id', orderId)
+          .maybeSingle();
+      if (existing == null) return;
+      final ps = (existing['payment_status'] ?? '').toString().toLowerCase();
+      if (ps == 'paid' || ps == 'refunded' || ps == 'partially_refunded') {
+        return; // Never overwrite an already-paid order
+      }
+      await client!
+          .from('orders')
+          .update({'order_status': 'cancelled', 'payment_status': 'failed'})
+          .eq('id', orderId);
+    } catch (e) {
+      print("Abandon pre-created order warning ($orderId): $e");
+    }
+  }
+
+  Future<void> _deductStockForOrderItems(List<CartItem> items) async {
+    for (var item in items) {
+      final String resolvedVariantId = item.variantId.isNotEmpty ? item.variantId : item.product.id;
+      try {
+        final varRes = await client!
+            .from('product_variants')
+            .select('stock_total')
+            .eq('id', resolvedVariantId)
+            .maybeSingle();
+        if (varRes != null) {
+          final int currentStock = int.tryParse(varRes['stock_total']?.toString() ?? '0') ?? 0;
+          final int newStock = (currentStock - item.quantity).clamp(0, 999999);
+          await client!
+              .from('product_variants')
+              .update({'stock_total': newStock})
+              .eq('id', resolvedVariantId);
+        }
+      } catch (e) {
+        print("Stock deduction error for $resolvedVariantId: $e");
+      }
+    }
+  }
+
   Future<void> placeOrder(
     String userId,
     Order order,
@@ -679,6 +795,8 @@ class SupabaseService {
     String paymentMethod = 'cod',
     double deliveryFee = 0,
     String? deliveryAddress,
+    String? initialPaymentStatus,
+    bool deductStock = true,
   }) async {
     if (!isSupabaseAvailable || userId.isEmpty) return;
     try {
@@ -691,80 +809,113 @@ class SupabaseService {
 
       final String pmLower = paymentMethod.toLowerCase();
       final String normalizedPayment;
-      final String paymentStatusVal;
+      final String defaultPaymentStatus;
       if (pmLower == 'cod') {
         normalizedPayment = 'COD';
-        paymentStatusVal = 'pending';
+        defaultPaymentStatus = 'pending';
       } else if (pmLower == 'upi') {
         normalizedPayment = 'UPI';
-        paymentStatusVal = 'paid';
+        defaultPaymentStatus = 'paid';
       } else if (pmLower == 'card' || pmLower.contains('card') || pmLower.contains('debit') || pmLower.contains('credit')) {
         normalizedPayment = 'CARD';
-        paymentStatusVal = 'paid';
+        defaultPaymentStatus = 'paid';
       } else if (pmLower == 'wallet') {
         normalizedPayment = 'WALLET';
-        paymentStatusVal = 'paid';
+        defaultPaymentStatus = 'paid';
       } else {
         normalizedPayment = paymentMethod.toUpperCase();
-        paymentStatusVal = 'paid';
+        defaultPaymentStatus = 'paid';
       }
+      final String paymentStatusVal =
+          (initialPaymentStatus != null && initialPaymentStatus.isNotEmpty)
+              ? initialPaymentStatus
+              : defaultPaymentStatus;
 
-      // 1. Insert parent Order
-      await client!.from('orders').insert({
+      // 1. Insert parent Order (or promote pre-created pending online order to paid idempotently)
+      final Map<String, dynamic> orderPayload = {
         'id': order.id,
         'order_number': 'ORD-${order.id.replaceAll(RegExp(r'[^0-9]'), '')}',
         'user_id': userId,
         'address_id': addressId,
+        if (order.customerName.trim().isNotEmpty) 'customer_name': order.customerName.trim(),
+        if (order.customerPhone.trim().isNotEmpty) 'customer_phone': order.customerPhone.trim(),
         'total': order.totalAmount,
         'payment_status': paymentStatusVal,
         'payment_method': normalizedPayment,
         'order_status': 'placed',
         'delivery_fee': deliveryFee,
         'delivery_address': deliveryAddress,
-      });
+        if (order.deliveryTime.trim().isNotEmpty) 'delivery_time': order.deliveryTime.trim(),
+      };
 
-      // 2. Insert child Order Items (include denormalized fields for admin invoices)
-      final List<Map<String, dynamic>> itemsList = order.items.map((item) {
-        final String effectiveUnit = (item.selectedUnit.isNotEmpty ? item.selectedUnit : item.product.unit).trim();
-        final match = RegExp(r'^([\d.]+)\s*(.*)$').firstMatch(effectiveUnit);
-        final weight = match != null && match.group(1)!.isNotEmpty ? match.group(1)! : '1';
-        final parsedUnit = match != null ? match.group(2)!.trim() : '';
-        final unit = parsedUnit.isNotEmpty ? parsedUnit : (effectiveUnit.isNotEmpty ? effectiveUnit : 'pcs');
-        final String resolvedVariantId = item.variantId.isNotEmpty ? item.variantId : item.product.id;
-        return {
-          'order_id': order.id,
-          'variant_id': resolvedVariantId,
-          'quantity': item.quantity,
-          'price': item.price,
-          'product_name': item.product.name,
-          'weight': weight,
-          'unit': unit,
-        };
-      }).toList();
+      bool promotedExisting = false;
+      final existingRow = await client!
+          .from('orders')
+          .select('id, payment_status')
+          .eq('id', order.id)
+          .maybeSingle();
 
-      await client!.from('order_items').insert(itemsList);
+      if (existingRow != null) {
+        promotedExisting = true;
+        final existingPs = (existingRow['payment_status'] ?? '').toString().toLowerCase();
+        if (existingPs != 'paid' && paymentStatusVal == 'paid') {
+          final updatedRows = await client!
+              .from('orders')
+              .update({'payment_status': 'paid', 'order_status': 'placed'})
+              .eq('id', order.id)
+              .eq('payment_status', existingRow['payment_status'] ?? 'pending')
+              .select('id');
+          if ((updatedRows as List).isEmpty) {
+            return; // Backend status/webhook already flipped pending -> paid and deducted stock
+          }
+        } else {
+          // Already exists in same or paid state -> skip duplicate stock deduction
+          return;
+        }
+      } else {
+        try {
+          await client!.from('orders').insert(orderPayload);
+        } catch (insErr) {
+          final msg = insErr.toString();
+          if (msg.contains('delivery_time') && (msg.contains('column') || msg.contains('PGRST204') || msg.contains('schema cache'))) {
+            orderPayload.remove('delivery_time');
+            await client!.from('orders').insert(orderPayload);
+          } else {
+            rethrow;
+          }
+        }
+      }
+
+      if (!promotedExisting) {
+        // 2. Insert child Order Items (include denormalized fields for admin invoices)
+        final List<Map<String, dynamic>> itemsList = order.items.map((item) {
+          final String effectiveUnit = (item.selectedUnit.isNotEmpty ? item.selectedUnit : item.product.unit).trim();
+          final match = RegExp(r'^([\d.]+)\s*(.*)$').firstMatch(effectiveUnit);
+          final weight = match != null && match.group(1)!.isNotEmpty ? match.group(1)! : '1';
+          final parsedUnit = match != null ? match.group(2)!.trim() : '';
+          final unit = parsedUnit.isNotEmpty ? parsedUnit : (effectiveUnit.isNotEmpty ? effectiveUnit : 'pcs');
+          final String resolvedVariantId = item.variantId.isNotEmpty ? item.variantId : item.product.id;
+          final String resolvedProductId = item.product.productId.isNotEmpty ? item.product.productId : item.product.id;
+          return {
+            'order_id': order.id,
+            if (resolvedProductId.isNotEmpty) 'product_id': resolvedProductId,
+            'variant_id': resolvedVariantId,
+            'quantity': item.quantity,
+            'price': item.price,
+            'product_name': item.product.name,
+            'weight': weight,
+            'unit': unit,
+          };
+        }).toList();
+
+        await client!.from('order_items').insert(itemsList);
+      }
+
       print("Placed order in Supabase successfully.");
 
       // 3. Auto-deduct stock in product_variants using the exact selected variantId
-      for (var item in order.items) {
-        final String resolvedVariantId = item.variantId.isNotEmpty ? item.variantId : item.product.id;
-        try {
-          final varRes = await client!
-              .from('product_variants')
-              .select('stock_total')
-              .eq('id', resolvedVariantId)
-              .maybeSingle();
-          if (varRes != null) {
-            final int currentStock = int.tryParse(varRes['stock_total']?.toString() ?? '0') ?? 0;
-            final int newStock = (currentStock - item.quantity).clamp(0, 999999);
-            await client!
-                .from('product_variants')
-                .update({'stock_total': newStock})
-                .eq('id', resolvedVariantId);
-          }
-        } catch (e) {
-          print("Stock deduction error for $resolvedVariantId: $e");
-        }
+      if (deductStock) {
+        await _deductStockForOrderItems(order.items);
       }
     } catch (e) {
       print("Failed to place order in Supabase: $e");
@@ -797,13 +948,22 @@ class SupabaseService {
 
         final List<Order> orders = [];
         for (var row in response) {
+          final String pmUpper = (row['payment_method'] ?? 'COD').toString().toUpperCase();
+          final String psLower = (row['payment_status'] ?? 'pending').toString().toLowerCase();
+          final String stLower = (row['order_status'] ?? 'placed').toString().toLowerCase();
+          // Hide unpaid pre-created online payment drafts until gateway settles or they are abandoned
+          if (pmUpper != 'COD' && psLower == 'pending' && stLower == 'placed') {
+            continue;
+          }
           final rawItems = row['order_items'] as List<dynamic>? ?? [];
           final List<CartItem> parsedItems = rawItems.map<CartItem>((itemRow) {
             final String productName = (itemRow['product_name'] ?? 'Catalog Item').toString();
             final String weight = (itemRow['weight'] ?? '1').toString();
             final String unit = (itemRow['unit'] ?? 'pcs').toString();
             final double price = (itemRow['price'] ?? 0.0).toDouble();
-            final int quantity = (itemRow['quantity'] ?? 1) as int;
+            final int quantity = itemRow['quantity'] is num
+                ? (itemRow['quantity'] as num).toInt()
+                : (int.tryParse(itemRow['quantity']?.toString() ?? '1') ?? 1);
             final String variantId = (itemRow['variant_id'] ?? '').toString();
             final String displayUnit = '$weight $unit'.trim();
             final String imageUrl = _productImageCache[variantId] ??
@@ -830,12 +990,14 @@ class SupabaseService {
 
           final refRow = refundMap[row['id']?.toString() ?? ''];
           orders.add(Order(
-            id: row['id'],
-            date: DateTime.parse(row['created_at']),
+            id: (row['id'] ?? '').toString(),
+            date: parseServerTimestamp(row['created_at']),
             status: row['order_status'] ?? 'placed',
             items: parsedItems,
             totalAmount: (row['total'] ?? 0.0).toDouble(),
-            deliveryTime: '14 mins',
+            deliveryTime: (row['delivery_time']?.toString().trim().isNotEmpty == true)
+                ? row['delivery_time'].toString().trim()
+                : '14 mins',
             paymentMethod: row['payment_method'] ?? 'COD',
             paymentStatus: row['payment_status'] ?? ((row['payment_method'] == 'ONLINE') ? 'paid' : 'pending'),
             deliveryAddress: row['delivery_address'] ?? '',

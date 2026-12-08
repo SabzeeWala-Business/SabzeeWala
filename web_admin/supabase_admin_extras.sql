@@ -240,13 +240,42 @@ create table if not exists support_tickets (
   resolved_at timestamptz
 );
 
--- Ensure RLS allows admin panel access
-CREATE POLICY IF NOT EXISTS "Allow anon all on suppliers" ON public.suppliers FOR ALL TO anon USING (true) WITH CHECK (true);
-CREATE POLICY IF NOT EXISTS "Allow anon all on purchase_orders" ON public.purchase_orders FOR ALL TO anon USING (true) WITH CHECK (true);
-CREATE POLICY IF NOT EXISTS "Allow anon all on delivery_partners" ON public.delivery_partners FOR ALL TO anon USING (true) WITH CHECK (true);
-CREATE POLICY IF NOT EXISTS "Allow anon all on store_settings" ON public.store_settings FOR ALL TO anon USING (true) WITH CHECK (true);
-CREATE POLICY IF NOT EXISTS "Allow anon all on support_tickets" ON public.support_tickets FOR ALL TO anon USING (true) WITH CHECK (true);
-CREATE POLICY IF NOT EXISTS "Allow anon all on inventory_wastage" ON public.inventory_wastage FOR ALL TO anon USING (true) WITH CHECK (true);
+-- Ensure RLS allows admin panel access cleanly (valid PostgreSQL syntax)
+ALTER TABLE public.suppliers ENABLE ROW LEVEL SECURITY;
+DROP POLICY IF EXISTS "Allow anon all on suppliers" ON public.suppliers;
+CREATE POLICY "Allow anon all on suppliers" ON public.suppliers FOR ALL TO anon USING (true) WITH CHECK (true);
+DROP POLICY IF EXISTS "Allow auth all on suppliers" ON public.suppliers;
+CREATE POLICY "Allow auth all on suppliers" ON public.suppliers FOR ALL TO authenticated USING (true) WITH CHECK (true);
+
+ALTER TABLE public.purchase_orders ENABLE ROW LEVEL SECURITY;
+DROP POLICY IF EXISTS "Allow anon all on purchase_orders" ON public.purchase_orders;
+CREATE POLICY "Allow anon all on purchase_orders" ON public.purchase_orders FOR ALL TO anon USING (true) WITH CHECK (true);
+DROP POLICY IF EXISTS "Allow auth all on purchase_orders" ON public.purchase_orders;
+CREATE POLICY "Allow auth all on purchase_orders" ON public.purchase_orders FOR ALL TO authenticated USING (true) WITH CHECK (true);
+
+ALTER TABLE public.delivery_partners ENABLE ROW LEVEL SECURITY;
+DROP POLICY IF EXISTS "Allow anon all on delivery_partners" ON public.delivery_partners;
+CREATE POLICY "Allow anon all on delivery_partners" ON public.delivery_partners FOR ALL TO anon USING (true) WITH CHECK (true);
+DROP POLICY IF EXISTS "Allow auth all on delivery_partners" ON public.delivery_partners;
+CREATE POLICY "Allow auth all on delivery_partners" ON public.delivery_partners FOR ALL TO authenticated USING (true) WITH CHECK (true);
+
+ALTER TABLE public.store_settings ENABLE ROW LEVEL SECURITY;
+DROP POLICY IF EXISTS "Allow anon all on store_settings" ON public.store_settings;
+CREATE POLICY "Allow anon all on store_settings" ON public.store_settings FOR ALL TO anon USING (true) WITH CHECK (true);
+DROP POLICY IF EXISTS "Allow auth all on store_settings" ON public.store_settings;
+CREATE POLICY "Allow auth all on store_settings" ON public.store_settings FOR ALL TO authenticated USING (true) WITH CHECK (true);
+
+ALTER TABLE public.support_tickets ENABLE ROW LEVEL SECURITY;
+DROP POLICY IF EXISTS "Allow anon all on support_tickets" ON public.support_tickets;
+CREATE POLICY "Allow anon all on support_tickets" ON public.support_tickets FOR ALL TO anon USING (true) WITH CHECK (true);
+DROP POLICY IF EXISTS "Allow auth all on support_tickets" ON public.support_tickets;
+CREATE POLICY "Allow auth all on support_tickets" ON public.support_tickets FOR ALL TO authenticated USING (true) WITH CHECK (true);
+
+ALTER TABLE public.inventory_wastage ENABLE ROW LEVEL SECURITY;
+DROP POLICY IF EXISTS "Allow anon all on inventory_wastage" ON public.inventory_wastage;
+CREATE POLICY "Allow anon all on inventory_wastage" ON public.inventory_wastage FOR ALL TO anon USING (true) WITH CHECK (true);
+DROP POLICY IF EXISTS "Allow auth all on inventory_wastage" ON public.inventory_wastage;
+CREATE POLICY "Allow auth all on inventory_wastage" ON public.inventory_wastage FOR ALL TO authenticated USING (true) WITH CHECK (true);
 
 -- Push Notifications Audit Log & Campaign Store
 CREATE TABLE IF NOT EXISTS public.notifications (
@@ -273,7 +302,11 @@ ALTER TABLE IF EXISTS public.notifications
   ADD COLUMN IF NOT EXISTS sent_by text,
   ADD COLUMN IF NOT EXISTS campaign_meta jsonb DEFAULT '{}'::jsonb;
 
-CREATE POLICY IF NOT EXISTS "Allow anon all on notifications" ON public.notifications FOR ALL TO anon USING (true) WITH CHECK (true);
+ALTER TABLE public.notifications ENABLE ROW LEVEL SECURITY;
+DROP POLICY IF EXISTS "Allow anon all on notifications" ON public.notifications;
+CREATE POLICY "Allow anon all on notifications" ON public.notifications FOR ALL TO anon USING (true) WITH CHECK (true);
+DROP POLICY IF EXISTS "Allow auth all on notifications" ON public.notifications;
+CREATE POLICY "Allow auth all on notifications" ON public.notifications FOR ALL TO authenticated USING (true) WITH CHECK (true);
 
 -- ============================================================================
 -- Customer Product Reviews, Order Refunds & Item Returns
@@ -366,14 +399,20 @@ CREATE INDEX IF NOT EXISTS idx_returns_status ON public.returns (status);
 ALTER TABLE public.reviews ENABLE ROW LEVEL SECURITY;
 DROP POLICY IF EXISTS "Allow anon all on reviews" ON public.reviews;
 CREATE POLICY "Allow anon all on reviews" ON public.reviews FOR ALL TO anon USING (true) WITH CHECK (true);
+DROP POLICY IF EXISTS "Allow auth all on reviews" ON public.reviews;
+CREATE POLICY "Allow auth all on reviews" ON public.reviews FOR ALL TO authenticated USING (true) WITH CHECK (true);
 
 ALTER TABLE public.refunds ENABLE ROW LEVEL SECURITY;
 DROP POLICY IF EXISTS "Allow anon all on refunds" ON public.refunds;
 CREATE POLICY "Allow anon all on refunds" ON public.refunds FOR ALL TO anon USING (true) WITH CHECK (true);
+DROP POLICY IF EXISTS "Allow auth all on refunds" ON public.refunds;
+CREATE POLICY "Allow auth all on refunds" ON public.refunds FOR ALL TO authenticated USING (true) WITH CHECK (true);
 
 ALTER TABLE public.returns ENABLE ROW LEVEL SECURITY;
 DROP POLICY IF EXISTS "Allow anon all on returns" ON public.returns;
 CREATE POLICY "Allow anon all on returns" ON public.returns FOR ALL TO anon USING (true) WITH CHECK (true);
+DROP POLICY IF EXISTS "Allow auth all on returns" ON public.returns;
+CREATE POLICY "Allow auth all on returns" ON public.returns FOR ALL TO authenticated USING (true) WITH CHECK (true);
 
 -- Cancellation Window & Gateway Refund Reconciliation Extensions (Idempotent)
 ALTER TABLE IF EXISTS public.orders

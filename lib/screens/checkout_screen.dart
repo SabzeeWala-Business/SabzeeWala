@@ -461,15 +461,22 @@ class _CheckoutScreenState extends State<CheckoutScreen> {
                                                     color: const Color(0xFFE0EBE0),
                                                   ),
                                                 ),
-                                                child: const Row(
+                                                child: Row(
                                                   mainAxisSize: MainAxisSize.min,
                                                   children: [
-                                                    Icon(Icons.bolt_rounded,
-                                                        size: 13, color: AppColors.primary),
-                                                    SizedBox(width: 2),
+                                                    Icon(
+                                                      appState.selectedDeliverySlot != null
+                                                          ? Icons.schedule_rounded
+                                                          : Icons.bolt_rounded,
+                                                      size: 13,
+                                                      color: AppColors.primary,
+                                                    ),
+                                                    const SizedBox(width: 2),
                                                     Text(
-                                                      '10-14 mins',
-                                                      style: TextStyle(
+                                                      appState.selectedDeliverySlot != null
+                                                          ? 'Scheduled'
+                                                          : '10-14 mins',
+                                                      style: const TextStyle(
                                                         fontSize: 10.5,
                                                         fontWeight: FontWeight.w700,
                                                         color: AppColors.primary,
@@ -480,6 +487,17 @@ class _CheckoutScreenState extends State<CheckoutScreen> {
                                               ),
                                             ],
                                           ),
+                                          if (appState.selectedDeliverySlot != null) ...[
+                                            const SizedBox(height: 6),
+                                            Text(
+                                              'Slot: ${appState.selectedDeliverySlot}',
+                                              style: const TextStyle(
+                                                fontSize: 11.5,
+                                                fontWeight: FontWeight.w700,
+                                                color: AppColors.primary,
+                                              ),
+                                            ),
+                                          ],
                                           const SizedBox(height: 8),
                                           Text(
                                             activeAddress.addressLine,
@@ -729,14 +747,20 @@ class _CheckoutScreenState extends State<CheckoutScreen> {
                                   title: 'Offers & Coupons',
                                 ),
                                 const SizedBox(height: 12),
-                                ...appState.coupons.map((coupon) {
+                                ...appState.coupons
+                                    .where((c) => c.status.toLowerCase() == 'active')
+                                    .map((coupon) {
                                   final discountVal = coupon.isFreeDelivery
-                                      ? appState.deliveryFee
-                                      : (coupon.discountPercent > 0
-                                          ? (appState.cartSubtotal *
-                                                  coupon.discountPercent)
-                                              .roundToDouble()
-                                          : coupon.discountAmount);
+                                      ? appState.activeDeliveryFee
+                                      : (coupon.code.toUpperCase() == 'HDFC150'
+                                          ? ((appState.cartSubtotal * 0.10).roundToDouble() > 150.0
+                                              ? 150.0
+                                              : (appState.cartSubtotal * 0.10).roundToDouble())
+                                          : (coupon.discountPercent > 0
+                                              ? (appState.cartSubtotal *
+                                                      coupon.discountPercent)
+                                                  .roundToDouble()
+                                              : coupon.discountAmount));
                                   return Padding(
                                     padding: const EdgeInsets.only(bottom: 8.0),
                                     child: _buildCouponCard(
@@ -1085,23 +1109,30 @@ class _CheckoutScreenState extends State<CheckoutScreen> {
 
                                       setState(() => _isPlacingOrder = true);
                                       try {
+                                        BuildContext? loadingDialogContext;
                                         showDialog(
                                           context: context,
                                           barrierDismissible: false,
-                                          builder: (context) => const Center(
-                                            child: CircularProgressIndicator(
-                                              valueColor:
-                                                  AlwaysStoppedAnimation<Color>(
-                                                      AppColors.primary),
-                                            ),
-                                          ),
+                                          builder: (dialogCtx) {
+                                            loadingDialogContext = dialogCtx;
+                                            return const Center(
+                                              child: CircularProgressIndicator(
+                                                valueColor:
+                                                    AlwaysStoppedAnimation<Color>(
+                                                        AppColors.primary),
+                                              ),
+                                            );
+                                          },
                                         );
 
                                         final String? validationError =
                                             await appState
                                                 .validateCartAndCheckout();
 
-                                        if (context.mounted) {
+                                        if (loadingDialogContext != null &&
+                                            loadingDialogContext!.mounted) {
+                                          Navigator.pop(loadingDialogContext!);
+                                        } else if (context.mounted) {
                                           Navigator.pop(context); // Dismiss loading
                                         }
 
@@ -1148,8 +1179,12 @@ class _CheckoutScreenState extends State<CheckoutScreen> {
                                                                       .circular(
                                                                           8)),
                                                     ),
-                                                    onPressed: () =>
-                                                        Navigator.pop(ctx),
+                                                    onPressed: () {
+                                                      Navigator.pop(ctx);
+                                                      if (appState.cartItems.isEmpty && context.mounted) {
+                                                        Navigator.pop(context);
+                                                      }
+                                                    },
                                                     child: const Text(
                                                       "Update Cart",
                                                       style: TextStyle(
@@ -1176,13 +1211,23 @@ class _CheckoutScreenState extends State<CheckoutScreen> {
 
                                         if (livePayTotal <= 0 &&
                                             appState.useWallet) {
-                                          appState.placeOrder(
+                                          final ok = await appState.placeOrderAndSync(
                                             'wallet',
                                             instructions:
                                                 _instructionsController.text
                                                     .trim(),
                                             customAmount: 0.0,
                                           );
+                                          if (!context.mounted) return;
+                                          if (!ok) {
+                                            ScaffoldMessenger.of(context).showSnackBar(
+                                              const SnackBar(
+                                                content: Text('Could not submit order to server. Please check internet & retry.'),
+                                                backgroundColor: Colors.redAccent,
+                                              ),
+                                            );
+                                            return;
+                                          }
                                           Navigator.pushReplacement(
                                             context,
                                             smoothRoute(
@@ -1190,21 +1235,66 @@ class _CheckoutScreenState extends State<CheckoutScreen> {
                                           );
                                         } else if (_selectedPaymentMethod ==
                                             'cod') {
-                                          appState.placeOrder(
+                                          final ok = await appState.placeOrderAndSync(
                                             _selectedPaymentMethod,
                                             instructions:
                                                 _instructionsController.text
                                                     .trim(),
                                             customAmount: livePayTotal,
                                           );
+                                          if (!context.mounted) return;
+                                          if (!ok) {
+                                            ScaffoldMessenger.of(context).showSnackBar(
+                                              const SnackBar(
+                                                content: Text('Could not submit order to server. Please check internet & retry.'),
+                                                backgroundColor: Colors.redAccent,
+                                              ),
+                                            );
+                                            return;
+                                          }
                                           Navigator.pushReplacement(
                                             context,
                                             smoothRoute(
                                                 const OrderConfirmationScreen()),
                                           );
                                         } else {
-                                          _showPaymentGateway(
-                                              context, appState, livePayTotal);
+                                          final unresolved = await appState
+                                              .inspectUnresolvedPendingOnlineOrder();
+                                          if (!context.mounted) return;
+                                          if (unresolved != null &&
+                                              unresolved['status'] == 'paid') {
+                                            Navigator.pushReplacement(
+                                              context,
+                                              smoothRoute(
+                                                  const OrderConfirmationScreen()),
+                                            );
+                                            return;
+                                          }
+                                          String? resumeOrderId;
+                                          if (unresolved != null &&
+                                              unresolved['status'] == 'pending') {
+                                            final pendingId =
+                                                unresolved['orderId']?.toString();
+                                            final double? pendingAmt =
+                                                unresolved['amount'] as double?;
+                                            if (pendingId != null &&
+                                                pendingId.isNotEmpty) {
+                                              final bool sameTotal =
+                                                  pendingAmt == null ||
+                                                      (pendingAmt - livePayTotal)
+                                                              .abs() <
+                                                          1.0;
+                                              if (sameTotal) {
+                                                resumeOrderId = pendingId;
+                                              }
+                                            }
+                                          }
+                                          await _showPaymentGateway(
+                                            context,
+                                            appState,
+                                            livePayTotal,
+                                            resumePendingOrderId: resumeOrderId,
+                                          );
                                         }
                                       } finally {
                                         if (mounted) {
@@ -1516,12 +1606,17 @@ class _CheckoutScreenState extends State<CheckoutScreen> {
     );
   }
 
-  void _showPaymentGateway(BuildContext context, AppState appState, double total) {
+  Future<void> _showPaymentGateway(
+    BuildContext context,
+    AppState appState,
+    double total, {
+    String? resumePendingOrderId,
+  }) {
     final String phone = appState.userMobile ?? '9999999999';
     final String name = appState.userName.isNotEmpty ? appState.userName : 'Sabzee Customer';
     final String instructions = _instructionsController.text.trim();
 
-    showModalBottomSheet(
+    return showModalBottomSheet<void>(
       context: context,
       isScrollControlled: true,
       isDismissible: false,
@@ -1535,6 +1630,7 @@ class _CheckoutScreenState extends State<CheckoutScreen> {
           customerPhone: phone,
           customerName: name,
           instructions: instructions,
+          initialPendingOrderId: resumePendingOrderId,
           buildUpiContent: (onPay, amt, onCancel) =>
               _buildUPIGatewayContent(onPay, amt, onCancel: onCancel),
           buildCardContent: (onPay, amt, onCancel) =>
@@ -1830,6 +1926,7 @@ class _CashfreePaymentSheet extends StatefulWidget {
   final String customerPhone;
   final String customerName;
   final String instructions;
+  final String? initialPendingOrderId;
   final Widget Function(Function([String?]) onPay, double total, VoidCallback onCancel) buildUpiContent;
   final Widget Function(VoidCallback onPay, double total, VoidCallback onCancel) buildCardContent;
   final void Function(String verifiedOrderId) onConfirmed;
@@ -1842,6 +1939,7 @@ class _CashfreePaymentSheet extends StatefulWidget {
     required this.customerPhone,
     required this.customerName,
     required this.instructions,
+    this.initialPendingOrderId,
     required this.buildUpiContent,
     required this.buildCardContent,
     required this.onConfirmed,
@@ -1868,17 +1966,39 @@ class _CashfreePaymentSheetState extends State<_CashfreePaymentSheet>
   bool _verificationInFlight = false;
   bool _orderConfirmed = false;
   Timer? _resumeGraceTimer;
+  Timer? _pendingPollTimer;
+  int _pendingPollCount = 0;
+  static const int _maxPendingPolls = 12;
+  bool _queuedSdkSuccess = false;
+  bool _hasQueuedSdkFailure = false;
+  String? _queuedSdkErrorCode;
+  String? _queuedSdkErrorMessage;
 
   @override
   void initState() {
     super.initState();
     WidgetsBinding.instance.addObserver(this);
+    final pendingOrder = widget.initialPendingOrderId;
+    if (pendingOrder != null && pendingOrder.isNotEmpty) {
+      _activeOrderId = pendingOrder;
+      _sessionTotal = widget.total;
+      _stage = _PaymentSheetStage.pending;
+      _statusText = 'Unresolved Payment Found';
+      _detailMessage =
+          'A previous payment attempt is still awaiting confirmation. Checking its status now — please wait before starting a new payment.';
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted && !_orderConfirmed) {
+          _verifyGatewayOutcome(orderId: pendingOrder, fromLifecycleResume: true);
+        }
+      });
+    }
   }
 
   @override
   void dispose() {
     WidgetsBinding.instance.removeObserver(this);
     _resumeGraceTimer?.cancel();
+    _pendingPollTimer?.cancel();
     super.dispose();
   }
 
@@ -1920,6 +2040,10 @@ class _CashfreePaymentSheetState extends State<_CashfreePaymentSheet>
     }
 
     _resumeGraceTimer?.cancel();
+    _pendingPollTimer?.cancel();
+    _pendingPollCount = 0;
+    _queuedSdkSuccess = false;
+    _hasQueuedSdkFailure = false;
     setState(() {
       _stage = _PaymentSheetStage.launching;
       _statusText = upiAppPackage != null
@@ -1967,6 +2091,13 @@ class _CashfreePaymentSheetState extends State<_CashfreePaymentSheet>
         _paymentSessionId = sessionData['paymentSessionId'] as String;
         _environment = envStr == 'PRODUCTION' ? CFEnvironment.PRODUCTION : CFEnvironment.SANDBOX;
         _sessionTotal = widget.total;
+        await widget.appState.preparePendingOnlineOrder(
+          orderId: _activeOrderId!,
+          paymentMethod: widget.paymentMethod,
+          amount: widget.total,
+          instructions: widget.instructions,
+        );
+        if (!mounted) return;
       }
 
       setState(() {
@@ -2014,33 +2145,77 @@ class _CashfreePaymentSheetState extends State<_CashfreePaymentSheet>
     }
   }
 
+  void _startPendingAutoPoll(String orderId) {
+    _pendingPollTimer?.cancel();
+    if (!mounted || _orderConfirmed || _pendingPollCount >= _maxPendingPolls) {
+      return;
+    }
+    _pendingPollTimer = Timer(const Duration(seconds: 4), () {
+      if (!mounted || _orderConfirmed || _stage != _PaymentSheetStage.pending) {
+        return;
+      }
+      if (_verificationInFlight) {
+        _startPendingAutoPoll(orderId);
+        return;
+      }
+      _pendingPollCount++;
+      _verifyGatewayOutcome(
+        orderId: orderId,
+        fromPendingAutoPoll: true,
+      );
+    });
+  }
+
   Future<void> _verifyGatewayOutcome({
     required String orderId,
     bool wasErrorCallback = false,
     bool fromLifecycleResume = false,
+    bool fromPendingAutoPoll = false,
     String? sdkErrorCode,
     String? sdkErrorMessage,
   }) async {
     _resumeGraceTimer?.cancel();
+    if (!fromPendingAutoPoll) {
+      _pendingPollTimer?.cancel();
+    }
     _awaitingGatewayResult = false;
-    if (!mounted || _verificationInFlight || _orderConfirmed) return;
+    if (!mounted || _orderConfirmed) return;
 
-    setState(() {
+    if (_verificationInFlight) {
+      if (!wasErrorCallback && !fromLifecycleResume && !fromPendingAutoPoll) {
+        _queuedSdkSuccess = true;
+        _hasQueuedSdkFailure = false;
+      } else if (wasErrorCallback && !_queuedSdkSuccess) {
+        _hasQueuedSdkFailure = true;
+        _queuedSdkErrorCode = sdkErrorCode;
+        _queuedSdkErrorMessage = sdkErrorMessage;
+      }
+      return;
+    }
+
+    if (!fromPendingAutoPoll) {
+      setState(() {
+        _verificationInFlight = true;
+        _stage = _PaymentSheetStage.verifying;
+        _statusText = 'Verifying Payment...';
+        _detailMessage = 'Confirming actual transaction status with Cashfree server.';
+      });
+    } else {
       _verificationInFlight = true;
-      _stage = _PaymentSheetStage.verifying;
-      _statusText = 'Verifying Payment...';
-      _detailMessage = 'Confirming actual transaction status with Cashfree server.';
-    });
+    }
 
     try {
       final bool looksCancelled =
           wasErrorCallback && _looksLikeCancellation(sdkErrorCode, sdkErrorMessage);
+      final int attempts = fromPendingAutoPoll
+          ? 1
+          : (looksCancelled ? 1 : (fromLifecycleResume ? 2 : 3));
       final verification = await CashfreeService().verifyOrderPayment(
         orderId: orderId,
         sdkHintCode: sdkErrorCode,
         sdkHintMessage: sdkErrorMessage,
         treatActiveAsCancelled: looksCancelled,
-        maxAttempts: looksCancelled ? 1 : (fromLifecycleResume ? 2 : 3),
+        maxAttempts: attempts,
       );
 
       if (!mounted || _orderConfirmed) return;
@@ -2050,8 +2225,13 @@ class _CashfreePaymentSheetState extends State<_CashfreePaymentSheet>
           _confirmVerifiedOrder(orderId);
           return;
         case PaymentVerificationStatus.cancelled:
+          _pendingPollTimer?.cancel();
+          unawaited(widget.appState.abandonPendingOnlineOrder(orderId));
           setState(() {
             _verificationInFlight = false;
+            _activeOrderId = null;
+            _paymentSessionId = null;
+            _environment = null;
             _stage = _PaymentSheetStage.cancelled;
             _statusText = 'Payment Cancelled';
             _detailMessage =
@@ -2059,6 +2239,7 @@ class _CashfreePaymentSheetState extends State<_CashfreePaymentSheet>
           });
           return;
         case PaymentVerificationStatus.failed:
+          _pendingPollTimer?.cancel();
           setState(() {
             _verificationInFlight = false;
             _stage = _PaymentSheetStage.failed;
@@ -2067,6 +2248,8 @@ class _CashfreePaymentSheetState extends State<_CashfreePaymentSheet>
           });
           return;
         case PaymentVerificationStatus.expired:
+          _pendingPollTimer?.cancel();
+          unawaited(widget.appState.abandonPendingOnlineOrder(orderId));
           setState(() {
             _verificationInFlight = false;
             _activeOrderId = null;
@@ -2079,24 +2262,54 @@ class _CashfreePaymentSheetState extends State<_CashfreePaymentSheet>
           });
           return;
         case PaymentVerificationStatus.pending:
+          _verificationInFlight = false;
+          if (_queuedSdkSuccess) {
+            _queuedSdkSuccess = false;
+            _hasQueuedSdkFailure = false;
+            await _verifyGatewayOutcome(orderId: orderId);
+            return;
+          }
+          if (_hasQueuedSdkFailure) {
+            final qCode = _queuedSdkErrorCode;
+            final qMsg = _queuedSdkErrorMessage;
+            _hasQueuedSdkFailure = false;
+            _queuedSdkErrorCode = null;
+            _queuedSdkErrorMessage = null;
+            await _verifyGatewayOutcome(
+              orderId: orderId,
+              wasErrorCallback: true,
+              sdkErrorCode: qCode,
+              sdkErrorMessage: qMsg,
+            );
+            return;
+          }
+          final bool canAutoPoll = _pendingPollCount < _maxPendingPolls;
           setState(() {
-            _verificationInFlight = false;
             _stage = _PaymentSheetStage.pending;
             _statusText = 'Payment Pending Verification';
             _detailMessage = verification.isTransientError
-                ? 'Could not confirm payment with server yet. Please tap Check Status or wait a moment — do not repay until verified.'
-                : 'Your UPI/bank payment is still pending confirmation. Your cart is preserved until status is confirmed.';
+                ? 'Could not confirm payment with server yet. Checking automatically — or tap Refresh below. Do not repay until verified.'
+                : canAutoPoll
+                    ? 'Confirming your UPI/bank transaction automatically... Your cart is preserved safely.'
+                    : 'Your UPI/bank payment is still pending confirmation. Your cart is preserved until status is confirmed.';
           });
+          if (canAutoPoll) {
+            _startPendingAutoPoll(orderId);
+          }
           return;
       }
     } catch (e) {
       if (!mounted) return;
+      _verificationInFlight = false;
+      final bool canAutoPoll = _pendingPollCount < _maxPendingPolls;
       setState(() {
-        _verificationInFlight = false;
         _stage = _PaymentSheetStage.pending;
         _statusText = 'Payment Pending Verification';
         _detailMessage = 'Temporary connection issue while checking status. Tap Check Status to verify.';
       });
+      if (canAutoPoll) {
+        _startPendingAutoPoll(orderId);
+      }
     }
   }
 
@@ -2106,6 +2319,7 @@ class _CashfreePaymentSheetState extends State<_CashfreePaymentSheet>
     _verificationInFlight = false;
     _awaitingGatewayResult = false;
     _resumeGraceTimer?.cancel();
+    _pendingPollTimer?.cancel();
     widget.onConfirmed(orderId);
   }
 
@@ -2125,7 +2339,14 @@ class _CashfreePaymentSheetState extends State<_CashfreePaymentSheet>
         return;
       }
     }
-    await widget.onRequestDiscard();
+    final discarded = await widget.onRequestDiscard();
+    if (discarded && _activeOrderId != null) {
+      final abandonedOrderId = _activeOrderId!;
+      _activeOrderId = null;
+      _paymentSessionId = null;
+      _environment = null;
+      unawaited(widget.appState.abandonPendingOnlineOrder(abandonedOrderId));
+    }
   }
 
   Widget _buildStatusCard({
@@ -2291,10 +2512,13 @@ class _CashfreePaymentSheetState extends State<_CashfreePaymentSheet>
                     subtitle: _detailMessage,
                     actions: [
                       ElevatedButton.icon(
-                        onPressed: () => _verifyGatewayOutcome(
-                          orderId: _activeOrderId!,
-                          fromLifecycleResume: true,
-                        ),
+                        onPressed: () {
+                          _pendingPollCount = 0;
+                          _verifyGatewayOutcome(
+                            orderId: _activeOrderId!,
+                            fromLifecycleResume: true,
+                          );
+                        },
                         icon: const Icon(Icons.sync_rounded, size: 18),
                         style: ElevatedButton.styleFrom(
                           backgroundColor: AppColors.primary,
@@ -2315,7 +2539,7 @@ class _CashfreePaymentSheetState extends State<_CashfreePaymentSheet>
                       ),
                       const SizedBox(height: 8),
                       TextButton(
-                        onPressed: () => Navigator.of(context).pop(),
+                        onPressed: _handleSafeDismiss,
                         child: const Text('Return to Checkout (Keep Cart)'),
                       ),
                     ],
@@ -2358,7 +2582,7 @@ class _CashfreePaymentSheetState extends State<_CashfreePaymentSheet>
                           ),
                           const SizedBox(height: 8),
                           TextButton(
-                            onPressed: () => Navigator.of(context).pop(),
+                            onPressed: _handleSafeDismiss,
                             child: const Text('Back to Checkout & Keep Cart'),
                           ),
                         ],
@@ -2407,7 +2631,7 @@ class _CashfreePaymentSheetState extends State<_CashfreePaymentSheet>
                                 ),
                                 const SizedBox(width: 8),
                                 InkWell(
-                                  onTap: () => Navigator.of(context).pop(),
+                                  onTap: _handleSafeDismiss,
                                   borderRadius: BorderRadius.circular(20),
                                   child: Container(
                                     padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 7),
@@ -2470,12 +2694,12 @@ class _CashfreePaymentSheetState extends State<_CashfreePaymentSheet>
                                   ? widget.buildUpiContent(
                                       _launchPayment,
                                       widget.total,
-                                      () => Navigator.of(context).pop(),
+                                      _handleSafeDismiss,
                                     )
                                   : widget.buildCardContent(
                                       () => _launchPayment(),
                                       widget.total,
-                                      () => Navigator.of(context).pop(),
+                                      _handleSafeDismiss,
                                     ),
                             ),
                           ),

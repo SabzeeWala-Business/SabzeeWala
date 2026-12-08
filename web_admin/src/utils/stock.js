@@ -88,3 +88,44 @@ export async function deductStockForDeliveredOrder(order) {
 
   return { ok: errors.length === 0, deducted, errors };
 }
+
+/**
+ * Restore variant stock_total when an order transitions to cancelled.
+ */
+export async function restoreStockForCancelledOrder(order) {
+  const items = order?.order_items || [];
+  if (!items.length) return { ok: true, restored: [], skipped: true };
+
+  const restored = [];
+  const errors = [];
+
+  for (const item of items) {
+    const variantId = item.variant_id;
+    const qty = Number(item.quantity || 0);
+    if (!variantId || qty <= 0) continue;
+
+    const { data: variant, error: fetchErr } = await supabase
+      .from('product_variants')
+      .select('id, product_id, stock_total, total_stock')
+      .eq('id', variantId)
+      .maybeSingle();
+
+    if (fetchErr || !variant) {
+      errors.push(variantId);
+      continue;
+    }
+
+    const current = getVariantStock(variant);
+    if (current == null) continue;
+
+    const next = Math.max(0, current + qty);
+    try {
+      await setVariantStock(variant.id, variant.product_id, next);
+      restored.push({ variantId: variant.id, qty, remaining: next });
+    } catch (e) {
+      errors.push(e.message);
+    }
+  }
+
+  return { ok: errors.length === 0, restored, errors };
+}

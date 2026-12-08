@@ -2,7 +2,7 @@ import React, { useEffect, useMemo, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { supabase, getAdminAuthHeaders } from '../supabase';
 import { money, orderTotal, statusPill } from '../utils/admin';
-import { deductStockForDeliveredOrder } from '../utils/stock';
+import { restoreStockForCancelledOrder } from '../utils/stock';
 import { NOTIFICATION_API_URL } from '../config';
 import { PageHead, Empty, Modal } from '../components/ui';
 
@@ -17,6 +17,7 @@ export default function OrdersPage() {
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState('');
   const [ok, setOk] = useState('');
+  const [updatingOrderId, setUpdatingOrderId] = useState(null);
 
   const KANBAN_COLS = [
     { id: 'placed', label: '🆕 Placed / New', color: '#3b82f6', bg: '#eff6ff' },
@@ -26,33 +27,80 @@ export default function OrdersPage() {
     { id: 'cancelled', label: '❌ Cancelled', color: '#ef4444', bg: '#fef2f2' },
   ];
 
+  const EXTRA_STATUS_OPTIONS = [
+    { id: 'accepted', label: 'Accepted' },
+    { id: 'packed', label: 'Packed' },
+    { id: 'ready', label: 'Ready' },
+    { id: 'shipped', label: 'Shipped' },
+    { id: 'returned', label: 'Returned' },
+    { id: 'rejected', label: 'Rejected' },
+  ];
+
   const renderPaymentBadge = (method, status) => {
     const m = String(method || '').toUpperCase();
-    const isPaid = String(status || '').toLowerCase() === 'paid';
+    const s = String(status || '').toLowerCase();
+    const isPaid = s === 'paid';
+    const labelSuffix =
+      s === 'paid'
+        ? '(PAID)'
+        : s === 'refunded'
+          ? '(REFUNDED)'
+          : s === 'partially_refunded'
+            ? '(PARTIAL REFUND)'
+            : s === 'failed'
+              ? '(FAILED)'
+              : '(PENDING)';
     if (m === 'COD' || m.includes('COD')) {
       return (
         <span className="badge" style={{ background: '#fff7ed', color: '#ea580c', border: '1px solid #ffedd5', fontSize: 10, fontWeight: 700 }}>
-          💵 COD {isPaid ? '(COLLECTED)' : '(PENDING)'}
+          💵 COD {isPaid ? '(COLLECTED)' : s === 'refunded' ? '(REFUNDED)' : '(PENDING)'}
         </span>
       );
     }
     if (m === 'UPI' || m.includes('UPI')) {
       return (
-        <span className="badge" style={{ background: '#ecfdf5', color: '#059669', border: '1px solid #a7f3d0', fontSize: 10, fontWeight: 700 }}>
-          ⚡ UPI (PAID)
+        <span
+          className="badge"
+          style={{
+            background: isPaid ? '#ecfdf5' : '#fefce8',
+            color: isPaid ? '#059669' : '#a16207',
+            border: `1px solid ${isPaid ? '#a7f3d0' : '#fde68a'}`,
+            fontSize: 10,
+            fontWeight: 700,
+          }}
+        >
+          ⚡ UPI {labelSuffix}
         </span>
       );
     }
     if (m === 'CARD' || m.includes('CARD') || m.includes('DEBIT') || m.includes('CREDIT')) {
       return (
-        <span className="badge" style={{ background: '#eff6ff', color: '#2563eb', border: '1px solid #bfdbfe', fontSize: 10, fontWeight: 700 }}>
-          💳 CARD (PAID)
+        <span
+          className="badge"
+          style={{
+            background: isPaid ? '#eff6ff' : '#fefce8',
+            color: isPaid ? '#2563eb' : '#a16207',
+            border: `1px solid ${isPaid ? '#bfdbfe' : '#fde68a'}`,
+            fontSize: 10,
+            fontWeight: 700,
+          }}
+        >
+          💳 CARD {labelSuffix}
         </span>
       );
     }
     return (
-      <span className="badge" style={{ background: '#f0fdf4', color: '#16a34a', border: '1px solid #bbf7d0', fontSize: 10, fontWeight: 700 }}>
-        🌐 {m || 'ONLINE'} (PAID)
+      <span
+        className="badge"
+        style={{
+          background: isPaid ? '#f0fdf4' : '#fefce8',
+          color: isPaid ? '#16a34a' : '#a16207',
+          border: `1px solid ${isPaid ? '#bbf7d0' : '#fde68a'}`,
+          fontSize: 10,
+          fontWeight: 700,
+        }}
+      >
+        🌐 {m || 'ONLINE'} {labelSuffix}
       </span>
     );
   };
@@ -116,104 +164,130 @@ export default function OrdersPage() {
   }, [orders, search, tab]);
 
   const updateStatus = async (id, newStatus) => {
+    if (updatingOrderId === id) return;
+    setUpdatingOrderId(id);
     setError('');
     setOk('');
-    const order = orders.find((o) => o.id === id);
-    if (!order) return;
-    
-    const prev = String(order.order_status || '').toLowerCase();
+    try {
+      const order = orders.find((o) => o.id === id);
+      if (!order) return;
 
-    const { error: err } = await supabase.from('orders').update({ order_status: newStatus }).eq('id', id);
-    if (err) {
-      setError(err.message);
-      return;
-    }
+      const prev = String(order.order_status || '').toLowerCase();
+      if (prev === newStatus) return;
 
-    let refundMsg = '';
-    // 1. Check for ONLINE/WALLET cancellation refunds (synced across wallet_transactions & refunds table)
-    if (newStatus === 'cancelled' && prev !== 'cancelled') {
-      const pm = String(order.payment_method || '').toUpperCase();
-      const totalAmount = parseFloat(order.total || orderTotal(order)) || 0;
-      const customerId = order.user_id;
+      const { error: err } = await supabase.from('orders').update({ order_status: newStatus }).eq('id', id);
+      if (err) {
+        setError(err.message);
+        return;
+      }
 
-      if (pm !== 'COD' && customerId && totalAmount > 0) {
-        try {
-          const [{ data: existingRefundTx }, { data: existingRefRows }] = await Promise.all([
-            supabase
-              .from('wallet_transactions')
-              .select('id')
-              .eq('type', 'refund')
-              .or(`order_id.eq.${order.id},description.ilike.%${order.id}%`)
-              .limit(1),
-            supabase
-              .from('refunds')
-              .select('id, status')
-              .eq('order_id', order.id)
-              .neq('status', 'rejected')
-              .limit(1),
-          ]);
+      let refundMsg = '';
+      // 1. Check for PAID non-COD cancellation refunds & restore order stock cleanly
+      if (newStatus === 'cancelled' && prev !== 'cancelled') {
+        await restoreStockForCancelledOrder(order);
 
-          if (
-            (!existingRefundTx || existingRefundTx.length === 0) &&
-            (!existingRefRows || existingRefRows.length === 0)
-          ) {
-            const { data: userData } = await supabase
-              .from('users')
-              .select('wallet_balance')
-              .eq('id', customerId)
-              .maybeSingle();
+        const pm = String(order.payment_method || '').toUpperCase();
+        const payStatus = String(order.payment_status || '').toLowerCase();
+        const totalAmount = parseFloat(order.total || orderTotal(order)) || 0;
+        const customerId = order.user_id;
 
-            const currentBalance = parseFloat(userData?.wallet_balance || 0);
-            const nextBalance = currentBalance + totalAmount;
+        if (pm !== 'COD' && ['paid', 'partially_refunded'].includes(payStatus) && customerId && totalAmount > 0) {
+          try {
+            const [{ data: existingRefundTx }, { data: existingRefRows }] = await Promise.all([
+              supabase
+                .from('wallet_transactions')
+                .select('id, amount, order_id, description')
+                .eq('type', 'refund')
+                .or(`order_id.eq.${order.id},description.ilike.%${order.id}%`),
+              supabase
+                .from('refunds')
+                .select('id, refund_amount, status, wallet_transaction_id')
+                .eq('order_id', order.id)
+                .neq('status', 'rejected'),
+            ]);
 
-            await supabase.from('users').update({ wallet_balance: nextBalance }).eq('id', customerId);
+            const linkedTxIds = new Set((existingRefRows || []).map((r) => r.wallet_transaction_id).filter(Boolean));
+            const alreadyFromRefunds = (existingRefRows || []).reduce((s, r) => s + Number(r.refund_amount || 0), 0);
+            const idRegex = new RegExp(`(?:^|[^A-Za-z0-9_])${String(order.id).replace(/[.*+?^${}()|[\\]\\\\]/g, '\\$&')}(?:$|[^A-Za-z0-9_])`);
+            const alreadyFromLegacyTx = (existingRefundTx || [])
+              .filter((t) => !linkedTxIds.has(t.id) && (String(t.order_id || '') === String(order.id) || idRegex.test(String(t.description || ''))))
+              .reduce((s, t) => s + Number(t.amount || 0), 0);
+            const remainingRefundable = Math.max(0, Number((totalAmount - alreadyFromRefunds - alreadyFromLegacyTx).toFixed(2)));
 
-            const { data: insertedTx } = await supabase
-              .from('wallet_transactions')
-              .insert({
-                user_id: customerId,
-                order_id: order.id,
-                amount: totalAmount,
-                type: 'refund',
-                description: `Refund for Cancelled Order #${order.id}`,
-                status: 'completed',
-              })
-              .select()
-              .maybeSingle();
+            if (remainingRefundable > 0.01) {
+              let nextBalance = remainingRefundable;
+              let rpcSucceeded = false;
+              try {
+                const { data: rpcBal, error: rpcErr } = await supabase.rpc('adjust_wallet_balance', {
+                  p_user_id: String(customerId),
+                  p_delta: remainingRefundable,
+                });
+                if (!rpcErr && rpcBal !== null && rpcBal !== undefined) {
+                  nextBalance = Number(rpcBal);
+                  rpcSucceeded = true;
+                }
+              } catch (_) {}
 
-            try {
-              await supabase.from('refunds').insert({
-                id: `REF_${Date.now()}_${Math.floor(Math.random() * 1000)}`,
-                order_id: order.id,
-                user_id: customerId,
-                customer_name: order.customer_name || 'Customer',
-                customer_phone: order.customer_phone || customerId,
-                original_order_amount: totalAmount,
-                refund_amount: totalAmount,
-                reason: 'Cancelled by Admin from Orders Management',
-                status: 'completed',
-                mode: 'wallet',
-                payment_method: order.payment_method || 'ONLINE',
-                transaction_reference: insertedTx?.id || order.id,
-                wallet_transaction_id: insertedTx?.id || null,
-                completed_at: new Date().toISOString(),
-              });
-            } catch (_) {}
+              if (!rpcSucceeded) {
+                const { data: userData } = await supabase
+                  .from('users')
+                  .select('wallet_balance')
+                  .eq('id', customerId)
+                  .maybeSingle();
 
-            await supabase
-              .from('orders')
-              .update({ payment_status: 'refunded' })
-              .eq('id', order.id);
+                const currentBalance = parseFloat(userData?.wallet_balance || 0);
+                nextBalance = Number((currentBalance + remainingRefundable).toFixed(2));
+                await supabase.from('users').update({ wallet_balance: nextBalance }).eq('id', customerId);
+              }
 
-            refundMsg = ` ₹${totalAmount} refunded and synchronized.`;
-          } else {
-            refundMsg = ' Refund already recorded for this order.';
+              const { data: insertedTx } = await supabase
+                .from('wallet_transactions')
+                .insert({
+                  user_id: customerId,
+                  order_id: order.id,
+                  amount: remainingRefundable,
+                  type: 'refund',
+                  description: `Refund for Cancelled Order #${order.id}`,
+                  status: 'completed',
+                })
+                .select()
+                .maybeSingle();
+
+              try {
+                await supabase.from('refunds').insert({
+                  id: `REF_${Date.now()}_${Math.floor(Math.random() * 1000)}`,
+                  order_id: order.id,
+                  user_id: customerId,
+                  customer_name: order.customer_name || 'Customer',
+                  customer_phone: order.customer_phone || customerId,
+                  original_order_amount: totalAmount,
+                  refund_amount: remainingRefundable,
+                  reason: 'Cancelled by Admin from Orders Management',
+                  status: 'completed',
+                  mode: 'wallet',
+                  payment_method: order.payment_method || 'ONLINE',
+                  transaction_reference: insertedTx?.id || order.id,
+                  wallet_transaction_id: insertedTx?.id || null,
+                  completed_at: new Date().toISOString(),
+                });
+              } catch (_) {}
+
+              await supabase
+                .from('orders')
+                .update({ payment_status: 'refunded' })
+                .eq('id', order.id);
+
+              refundMsg = ` ₹${remainingRefundable} refunded and stock restored.`;
+            } else {
+              refundMsg = ' Refund already recorded; stock restored.';
+            }
+          } catch (rErr) {
+            console.error('Order cancellation refund failed:', rErr);
           }
-        } catch (rErr) {
-          console.error('Order cancellation refund failed:', rErr);
+        } else {
+          refundMsg = pm !== 'COD' ? ' Unpaid/pending order cancelled without wallet credit; stock restored.' : ' Stock restored.';
         }
       }
-    }
 
     // 2. Sync rider count if order is delivered or cancelled
     if ((newStatus === 'delivered' || newStatus === 'cancelled') && (prev !== 'delivered' && prev !== 'cancelled')) {
@@ -239,32 +313,33 @@ export default function OrdersPage() {
       }
     }
 
-    // Auto deduct store inventory upon successful delivery
+    // Stock is already deducted when an order is placed; do not double-deduct on delivery.
     if (newStatus === 'delivered' && prev !== 'delivered') {
-      const result = await deductStockForDeliveredOrder(order);
-      const lines = (result.deducted || []).map((d) => `${d.sold} sold → ${d.remaining} left`).join(', ');
-      setOk(lines ? `Order Delivered! Stock updated: ${lines}${refundMsg}` : `Order Delivered and marked completed.${refundMsg}`);
+      setOk(`Order Delivered and marked completed.${refundMsg}`);
     } else {
       setOk(`Order ${id} updated to status: ${newStatus}.${refundMsg}`);
     }
 
-    // Trigger automated push notification to customer via FCM backend
-    try {
-      const headers = await getAdminAuthHeaders();
-      fetch(`${NOTIFICATION_API_URL}/api/notifications/order-status`, {
-        method: 'POST',
-        headers,
-        body: JSON.stringify({
-          orderId: id,
-          userId: order.user_id,
-          newStatus: newStatus,
-          riderName: order.rider_name,
-          riderPhone: order.rider_phone,
-        }),
-      }).catch((err) => console.log('FCM order alert dispatch error:', err));
-    } catch (_) {}
+      // Trigger automated push notification to customer via FCM backend
+      try {
+        const headers = await getAdminAuthHeaders();
+        fetch(`${NOTIFICATION_API_URL}/api/notifications/order-status`, {
+          method: 'POST',
+          headers,
+          body: JSON.stringify({
+            orderId: id,
+            userId: order.user_id,
+            newStatus: newStatus,
+            riderName: order.rider_name,
+            riderPhone: order.rider_phone,
+          }),
+        }).catch((err) => console.log('FCM order alert dispatch error:', err));
+      } catch (_) {}
 
-    load();
+      await load();
+    } finally {
+      setUpdatingOrderId((curr) => (curr === id ? null : curr));
+    }
   };
 
   const assignRider = async (orderId, riderId) => {
@@ -402,7 +477,7 @@ export default function OrdersPage() {
         />
         <select value={tab} onChange={(e) => setTab(e.target.value)} style={{ maxWidth: 180 }}>
           <option value="all">All Statuses ({orders.length})</option>
-          {KANBAN_COLS.map((col) => {
+          {[...KANBAN_COLS, ...EXTRA_STATUS_OPTIONS].map((col) => {
             const count = orders.filter((o) => (o.order_status || 'placed').toLowerCase() === col.id).length;
             return (
               <option key={col.id} value={col.id}>
@@ -503,8 +578,8 @@ export default function OrdersPage() {
                           </div>
 
                           <div style={{ fontSize: 12 }}>
-                            <strong>{o.customer_name}</strong>
-                            <div style={{ color: '#64748b', fontSize: 11 }}>📞 +{o.customer_phone}</div>
+                            <strong>{o.customer_name || 'Customer'}</strong>
+                            <div style={{ color: '#64748b', fontSize: 11 }}>📞 {o.customer_phone ? (String(o.customer_phone).startsWith('+') ? o.customer_phone : `+${o.customer_phone}`) : 'N/A'}</div>
                             <div
                               style={{
                                 color: '#475569',
@@ -989,9 +1064,24 @@ export default function OrdersPage() {
             <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: 10, marginTop: 2 }}>
               <span>Payment Mode:</span>
               <strong>
-                {String(printOrder.payment_method || '').toUpperCase() === 'COD'
-                  ? 'CASH ON DELIVERY (COLLECT ON DELIVERY)'
-                  : `${String(printOrder.payment_method || 'ONLINE').toUpperCase()} (PAID ONLINE)`}
+                {(() => {
+                  const pm = String(printOrder.payment_method || '').toUpperCase();
+                  const ps = String(printOrder.payment_status || '').toLowerCase();
+                  if (pm === 'COD') {
+                    return ps === 'paid' ? 'CASH ON DELIVERY (COLLECTED)' : 'CASH ON DELIVERY (COLLECT ON DELIVERY)';
+                  }
+                  const tag =
+                    ps === 'paid'
+                      ? 'PAID ONLINE'
+                      : ps === 'refunded'
+                        ? 'REFUNDED'
+                        : ps === 'partially_refunded'
+                          ? 'PARTIALLY REFUNDED'
+                          : ps === 'failed'
+                            ? 'PAYMENT FAILED'
+                            : 'PAYMENT PENDING';
+                  return `${pm || 'ONLINE'} (${tag})`;
+                })()}
               </strong>
             </div>
           </div>

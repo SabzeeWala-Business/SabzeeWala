@@ -1,6 +1,7 @@
 import 'dart:convert';
 import 'package:flutter/foundation.dart';
 import 'package:http/http.dart' as http;
+import 'package:shared_preferences/shared_preferences.dart';
 import 'package:flutter_cashfree_pg_sdk/api/cfpaymentgateway/cfpaymentgatewayservice.dart';
 import 'package:flutter_cashfree_pg_sdk/api/cfsession/cfsession.dart';
 import 'package:flutter_cashfree_pg_sdk/api/cftheme/cftheme.dart';
@@ -162,6 +163,21 @@ class CashfreeService {
   /// Cloud backend URL loaded securely from AppEnv
   String? cloudBackendUrl = AppEnv.backendApiUrl;
 
+  Future<Map<String, String>> _buildAuthHeaders({bool jsonBody = false}) async {
+    final headers = <String, String>{
+      if (jsonBody) 'Content-Type': 'application/json',
+      'Accept': 'application/json',
+    };
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      final token = prefs.getString('sabzee_auth_token')?.trim() ?? '';
+      if (token.isNotEmpty) {
+        headers['Authorization'] = 'Bearer $token';
+      }
+    } catch (_) {}
+    return headers;
+  }
+
   /// Request payment session from Sabzee backend or direct Cashfree fallback
   Future<Map<String, dynamic>> createOrderSession({
     required String orderId,
@@ -190,10 +206,11 @@ class CashfreeService {
       try {
         final String url =
             '${activeBackend.replaceAll(RegExp(r'/+$'), '')}/api/cashfree/create-order';
+        final headers = await _buildAuthHeaders(jsonBody: true);
         final response = await http
             .post(
               Uri.parse(url),
-              headers: {'Content-Type': 'application/json'},
+              headers: headers,
               body: jsonEncode({
                 'orderId': orderId,
                 'orderAmount': orderAmount,
@@ -206,10 +223,11 @@ class CashfreeService {
 
         final data = jsonDecode(response.body);
         if (response.statusCode == 200 && data['success'] == true) {
+          final String fallbackEnv = (useProduction && liveAppId.isNotEmpty) ? 'PRODUCTION' : 'SANDBOX';
           return {
             'paymentSessionId': data['paymentSessionId'] as String,
             'orderId': (data['orderId'] ?? orderId) as String,
-            'environment': (data['environment'] ?? 'SANDBOX') as String,
+            'environment': (data['environment'] ?? fallbackEnv) as String,
           };
         }
       } catch (e) {
@@ -238,10 +256,11 @@ class CashfreeService {
         try {
           final String url =
               '${activeBackend.replaceAll(RegExp(r'/+$'), '')}/api/cashfree/create-order';
+          final headers = await _buildAuthHeaders(jsonBody: true);
           final response = await http
               .post(
                 Uri.parse(url),
-                headers: {'Content-Type': 'application/json'},
+                headers: headers,
                 body: jsonEncode({
                   'orderId': orderId,
                   'orderAmount': orderAmount,
@@ -253,10 +272,11 @@ class CashfreeService {
               .timeout(const Duration(seconds: 30));
           final data = jsonDecode(response.body);
           if (response.statusCode == 200 && data['success'] == true) {
+            final String fallbackEnv = (useProduction && liveAppId.isNotEmpty) ? 'PRODUCTION' : 'SANDBOX';
             return {
               'paymentSessionId': data['paymentSessionId'] as String,
               'orderId': (data['orderId'] ?? orderId) as String,
-              'environment': 'PRODUCTION',
+              'environment': (data['environment'] ?? fallbackEnv) as String,
             };
           }
         } catch (_) {}
@@ -342,10 +362,11 @@ class CashfreeService {
       try {
         final String url = '${activeBackend.replaceAll(RegExp(r'/+$'), '')}/api/wallet/create-order';
         debugPrint('[Cashfree Wallet] Requesting session from backend: $url');
+        final headers = await _buildAuthHeaders(jsonBody: true);
         final response = await http
             .post(
               Uri.parse(url),
-              headers: {'Content-Type': 'application/json'},
+              headers: headers,
               body: jsonEncode({
                 'userId': customerPhone,
                 'amount': orderAmount,
@@ -393,6 +414,7 @@ class CashfreeService {
     final client = httpClient ?? http.Client();
     final bool shouldCloseClient = httpClient == null;
     bool hadTransientBackendError = false;
+    bool hadPermanentRejection = false;
 
     try {
       // 1. Try Backend verification endpoint (/api/wallet/verify-order) with cold-start retry
@@ -403,10 +425,11 @@ class CashfreeService {
         for (int attempt = 1; attempt <= maxAttempts; attempt++) {
           try {
             debugPrint('[Cashfree Wallet] Verifying order on backend (attempt $attempt/$maxAttempts): $url');
+            final headers = await _buildAuthHeaders(jsonBody: true);
             final response = await client
                 .post(
                   Uri.parse(url),
-                  headers: {'Content-Type': 'application/json'},
+                  headers: headers,
                   body: jsonEncode({
                     'orderId': orderId,
                     'userId': userId,
@@ -459,7 +482,11 @@ class CashfreeService {
               continue;
             }
 
-            hadTransientBackendError = response.statusCode >= 500 || response.statusCode == 408 || response.statusCode == 429;
+            if (response.statusCode >= 500 || response.statusCode == 408 || response.statusCode == 429) {
+              hadTransientBackendError = true;
+            } else if (response.statusCode >= 400 && response.statusCode < 500) {
+              hadPermanentRejection = true;
+            }
             break;
           } catch (e) {
             hadTransientBackendError = true;
@@ -512,7 +539,7 @@ class CashfreeService {
 
       return {
         'success': false,
-        'transientError': hadTransientBackendError || activeBackend.isNotEmpty,
+        'transientError': hadTransientBackendError || (!hadPermanentRejection && activeBackend.isNotEmpty),
         'message': 'Could not verify payment status with server yet. It will sync automatically.',
       };
     } finally {
@@ -522,17 +549,21 @@ class CashfreeService {
     }
   }
 
-  /// Classifies a gateway status + optional SDK hint strictly (PAID only when genuinely paid).
+  /// Classifies a gateway status + optional payment attempt status + optional SDK hint strictly (PAID only when genuinely paid).
   static PaymentVerificationStatus classifyGatewayOutcome({
     required String gatewayOrderStatus,
     required bool gatewayIsPaid,
+    String? latestPaymentStatus,
     String? sdkHintCode,
     String? sdkHintMessage,
     bool treatActiveAsCancelled = false,
   }) {
     final norm = gatewayOrderStatus.trim().toUpperCase();
+    final payNorm = (latestPaymentStatus ?? '').trim().toUpperCase();
 
-    if (norm == 'PAID' || (gatewayIsPaid && (norm.isEmpty || norm == 'SUCCESS'))) {
+    if (norm == 'PAID' ||
+        payNorm == 'SUCCESS' ||
+        (gatewayIsPaid && (norm.isEmpty || norm == 'SUCCESS'))) {
       return PaymentVerificationStatus.paid;
     }
     if (norm == 'EXPIRED') {
@@ -542,6 +573,16 @@ class CashfreeService {
       return PaymentVerificationStatus.cancelled;
     }
     if (norm == 'FAILED' || norm == 'FAILURE') {
+      return PaymentVerificationStatus.failed;
+    }
+
+    if (payNorm == 'USER_DROPPED' ||
+        payNorm == 'CANCELLED' ||
+        payNorm == 'CANCELED' ||
+        payNorm == 'VOID') {
+      return PaymentVerificationStatus.cancelled;
+    }
+    if (payNorm == 'FAILED' || payNorm == 'FAILURE' || payNorm == 'FLAGGED') {
       return PaymentVerificationStatus.failed;
     }
 
@@ -595,8 +636,9 @@ class CashfreeService {
         for (int attempt = 1; attempt <= effectiveAttempts; attempt++) {
           try {
             debugPrint('[Cashfree Order] Verifying payment status (attempt $attempt/$effectiveAttempts): $url');
+            final headers = await _buildAuthHeaders();
             final response = await client
-                .get(Uri.parse(url), headers: {'Accept': 'application/json'})
+                .get(Uri.parse(url), headers: headers)
                 .timeout(const Duration(seconds: 20));
 
             Map<String, dynamic> body = {};
@@ -609,7 +651,11 @@ class CashfreeService {
               final Map<String, dynamic> gwData =
                   body['data'] is Map<String, dynamic> ? body['data'] as Map<String, dynamic> : {};
               final String rawStatus = (body['orderStatus'] ?? gwData['order_status'] ?? 'ACTIVE').toString().toUpperCase();
-              final bool gwPaid = body['isPaid'] == true || rawStatus == 'PAID';
+              final String? latestPayStatus = body['paymentStatus']?.toString().trim().toUpperCase();
+              final String? failureReason = body['failureReason']?.toString().trim();
+              final bool gwPaid = body['isPaid'] == true ||
+                  rawStatus == 'PAID' ||
+                  latestPayStatus == 'SUCCESS';
               final double? amt = (gwData['order_amount'] as num?)?.toDouble();
 
               lastRawStatus = rawStatus;
@@ -618,6 +664,7 @@ class CashfreeService {
               final classified = classifyGatewayOutcome(
                 gatewayOrderStatus: rawStatus,
                 gatewayIsPaid: gwPaid,
+                latestPaymentStatus: latestPayStatus,
                 sdkHintCode: sdkHintCode,
                 sdkHintMessage: sdkHintMessage,
                 treatActiveAsCancelled: treatActiveAsCancelled,
@@ -636,6 +683,9 @@ class CashfreeService {
               if (classified == PaymentVerificationStatus.expired ||
                   classified == PaymentVerificationStatus.cancelled ||
                   classified == PaymentVerificationStatus.failed) {
+                final String failMsg = (failureReason != null && failureReason.isNotEmpty)
+                    ? failureReason
+                    : (sdkHintMessage?.isNotEmpty == true ? sdkHintMessage! : 'Payment failed on gateway.');
                 return OrderPaymentVerificationResult(
                   status: classified,
                   isPaid: false,
@@ -645,7 +695,7 @@ class CashfreeService {
                       ? 'Payment session expired before completion.'
                       : classified == PaymentVerificationStatus.cancelled
                           ? 'Payment was cancelled before completion.'
-                          : (sdkHintMessage?.isNotEmpty == true ? sdkHintMessage! : 'Payment failed on gateway.'),
+                          : failMsg,
                 );
               }
 
@@ -770,10 +820,11 @@ class CashfreeService {
     try {
       final String url =
           '${activeBackend.replaceAll(RegExp(r'/+$'), '')}/api/orders/${Uri.encodeComponent(orderId)}/cancel';
+      final headers = await _buildAuthHeaders(jsonBody: true);
       final response = await client
           .post(
             Uri.parse(url),
-            headers: {'Content-Type': 'application/json', 'Accept': 'application/json'},
+            headers: headers,
             body: jsonEncode({'userId': userId, 'reason': reason}),
           )
           .timeout(const Duration(seconds: 25));
@@ -803,8 +854,9 @@ class CashfreeService {
     try {
       final String url =
           '${activeBackend.replaceAll(RegExp(r'/+$'), '')}/api/orders/${Uri.encodeComponent(orderId)}/refund-status';
+      final headers = await _buildAuthHeaders();
       final response = await client
-          .get(Uri.parse(url), headers: {'Accept': 'application/json'})
+          .get(Uri.parse(url), headers: headers)
           .timeout(const Duration(seconds: 20));
       final Map<String, dynamic> data = jsonDecode(response.body) as Map<String, dynamic>;
       if (response.statusCode == 200 && data['success'] == true) {

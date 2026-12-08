@@ -114,11 +114,12 @@ class _ProductListScreenState extends State<ProductListScreen> {
         final subCatIds = matchingSubCats.map((s) => s.id).toSet();
         displayedProducts = categoryProducts.where((p) => !subCatIds.contains(p.subCategoryId)).toList();
       } else {
-        final subCatObj = matchingSubCats.firstWhere(
+        final matching = matchingSubCats.where(
           (s) => s.name.toLowerCase() == _selectedSubCategory.toLowerCase(),
-          orElse: () => matchingSubCats.first,
         );
-        displayedProducts = categoryProducts.where((p) => p.subCategoryId == subCatObj.id).toList();
+        if (matching.isNotEmpty) {
+          displayedProducts = categoryProducts.where((p) => p.subCategoryId == matching.first.id).toList();
+        }
       }
     }
 

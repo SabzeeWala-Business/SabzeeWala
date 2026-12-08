@@ -17,6 +17,21 @@ async function msg91SendOTP(phone) {
   const formatted = formatPhoneE164(phone);
 
   const attempts = [
+    // 0. Express backend /api/auth/send-otp (keeps reqId paired with backend verify-otp & JWT issuance)
+    async () => {
+      const res = await fetch(`${AUTH_API_URL}/api/auth/send-otp`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
+        body: JSON.stringify({ phone: formatted }),
+      });
+      const ct = res.headers.get('content-type') || '';
+      if (res.status === 404 || ct.includes('text/html')) throw new Error('skip');
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok || data.success === false || !data.reqId) {
+        throw new Error('skip');
+      }
+      return String(data.reqId);
+    },
     // 1. Unified server-side /api/otp
     async () => {
       const res = await fetch('/api/otp', {
@@ -131,7 +146,7 @@ async function msg91VerifyOTP(reqId, otp) {
       if (!res.ok || data.success === false) {
         throw new Error(data.error || 'Invalid OTP code.');
       }
-      return true;
+      return data['access-token'] || data.access_token || data.accessToken || true;
     },
     // 2. Netlify functions direct path
     async () => {
@@ -146,7 +161,7 @@ async function msg91VerifyOTP(reqId, otp) {
       if (!res.ok || data.success === false) {
         throw new Error(data.error || 'Invalid OTP code.');
       }
-      return true;
+      return data['access-token'] || data.access_token || data.accessToken || true;
     },
     // 3. Reverse proxy path
     async () => {
@@ -165,8 +180,8 @@ async function msg91VerifyOTP(reqId, otp) {
       const data = await res.json().catch(() => ({}));
       const type = (data.type || data.status || '').toLowerCase();
       const msg = (data.message || '').toLowerCase();
-      if (type === 'success' || msg.includes('verified') || msg.includes('otp verified')) {
-        return true;
+      if (type === 'success' || msg.includes('verified') || msg.includes('otp verified') || data['access-token'] || data.access_token) {
+        return data['access-token'] || data.access_token || (typeof data.message === 'string' && !/verified/i.test(data.message) ? data.message : true);
       }
       throw new Error(data.message || 'Invalid OTP code');
     },
@@ -185,8 +200,8 @@ async function msg91VerifyOTP(reqId, otp) {
       const data = await res.json().catch(() => ({}));
       const type = (data.type || data.status || '').toLowerCase();
       const msg = (data.message || '').toLowerCase();
-      if (type === 'success' || msg.includes('verified') || msg.includes('otp verified')) {
-        return true;
+      if (type === 'success' || msg.includes('verified') || msg.includes('otp verified') || data['access-token'] || data.access_token) {
+        return data['access-token'] || data.access_token || (typeof data.message === 'string' && !/verified/i.test(data.message) ? data.message : true);
       }
       throw new Error(data.message || 'Invalid OTP code');
     },
@@ -196,7 +211,7 @@ async function msg91VerifyOTP(reqId, otp) {
   for (const fn of attempts) {
     try {
       const ok = await fn();
-      if (ok) return true;
+      if (ok) return ok;
     } catch (e) {
       if (e.message !== 'skip') {
         lastErr = e;
@@ -211,7 +226,7 @@ async function msg91VerifyOTP(reqId, otp) {
  * Admin portal auth — no demo accounts.
  * Anyone who completes login here is saved as role=admin in profiles.
  */
-export default function AuthScreen({ onLoginSuccess }) {
+export default function AuthScreen({ onLoginSuccess, initialNotice = '' }) {
   // Only Phone OTP is active for now (Email commented out as requested)
   const [authMethod, setAuthMethod] = useState('otp'); // otp
   const [emailMode, setEmailMode] = useState('signin'); // signin | signup | forgot
@@ -229,7 +244,13 @@ export default function AuthScreen({ onLoginSuccess }) {
 
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState('');
-  const [info, setInfo] = useState('');
+  const [info, setInfo] = useState(initialNotice || '');
+
+  useEffect(() => {
+    if (initialNotice) {
+      setInfo(initialNotice);
+    }
+  }, [initialNotice]);
   const [rememberMe, setRememberMe] = useState(
     () => localStorage.getItem('sabzee_remember_email') != null
   );
@@ -264,12 +285,14 @@ export default function AuthScreen({ onLoginSuccess }) {
 
     // Query admin_users table
     let query = supabase.from('admin_users').select('*');
-    if (cleanEmail && cleanMobile) {
+    if (cleanEmail && cleanMobile.length === 10) {
       query = query.or(`email.ilike.${cleanEmail},mobile.ilike.%${cleanMobile}%`);
     } else if (cleanEmail) {
       query = query.ilike('email', cleanEmail);
-    } else if (cleanMobile) {
+    } else if (cleanMobile.length === 10) {
       query = query.ilike('mobile', `%${cleanMobile}%`);
+    } else {
+      return null;
     }
 
     const { data } = await query.limit(1);
@@ -492,10 +515,10 @@ export default function AuthScreen({ onLoginSuccess }) {
     setError('');
     setInfo('');
     try {
-      // Check admin status: if account is explicitly deactivated, block access
+      // Check admin status: require active admin/master record before sending OTP
       const adminRecord = await checkAdminAccess({ phoneDigits });
-      if (adminRecord && adminRecord.status && adminRecord.status !== 'active') {
-        setError('Access Denied: Your administrator account is deactivated. Contact Super Admin.');
+      if (!adminRecord || (adminRecord.status && adminRecord.status !== 'active')) {
+        setError('Access Denied: This mobile number is not authorized for Admin access.');
         return;
       }
 
@@ -530,7 +553,7 @@ export default function AuthScreen({ onLoginSuccess }) {
     try {
       // Re-verify authorization
       const adminRecord = await checkAdminAccess({ phoneDigits });
-      if (adminRecord && adminRecord.status && adminRecord.status !== 'active') {
+      if (!adminRecord || (adminRecord.status && adminRecord.status !== 'active')) {
         throw new Error('Access Denied: You do not have active admin permissions.');
       }
 
@@ -561,7 +584,28 @@ export default function AuthScreen({ onLoginSuccess }) {
       }
 
       if (!usedBackendVerify) {
-        await msg91VerifyOTP(otpReqId, otpCode.trim());
+        const msg91Token = await msg91VerifyOTP(otpReqId, otpCode.trim());
+        if (typeof msg91Token === 'string' && msg91Token.trim()) {
+          try {
+            const exchangeRes = await fetch(`${AUTH_API_URL}/api/auth/verify-widget-token`, {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
+              body: JSON.stringify({ accessToken: msg91Token.trim() }),
+            });
+            const exchangeData = await exchangeRes.json().catch(() => ({}));
+            if (exchangeRes.ok && exchangeData?.token) {
+              backendToken = exchangeData.token;
+            }
+          } catch (_) {
+            // Checked cleanly below
+          }
+        }
+      }
+
+      if (!backendToken) {
+        throw new Error(
+          'Admin session token could not be issued by the backend server. Please request a fresh OTP and try again.'
+        );
       }
 
       const profile = await saveAdminProfile({

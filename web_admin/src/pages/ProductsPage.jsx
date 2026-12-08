@@ -185,8 +185,9 @@ export default function ProductsPage() {
 
     // 2. Upsert Variants
     const keptVariantIds = new Set();
-    for (const v of form.variants) {
-      const variantId = v.id || `var_${prodId}_${v.weight}${v.unit}_${Date.now()}`.replace(/\s+/g, '');
+    for (let i = 0; i < form.variants.length; i++) {
+      const v = form.variants[i];
+      const variantId = v.id || `var_${prodId}_${v.weight}${v.unit}_${Date.now()}_${i}`.replace(/\s+/g, '');
       keptVariantIds.add(variantId);
       const payload = {
         id: variantId,
@@ -214,7 +215,11 @@ export default function ProductsPage() {
     // 3. Remove deleted variants that were removed in the modal
     const removedIds = (form.originalVariantIds || []).filter((id) => !keptVariantIds.has(id));
     if (removedIds.length > 0) {
-      await supabase.from('product_variants').delete().in('id', removedIds);
+      const { error: delErr } = await supabase.from('product_variants').delete().in('id', removedIds);
+      if (delErr) {
+        setError(`Saved product, but could not remove old variants cleanly: ${delErr.message}`);
+        return;
+      }
     }
 
     setSuccess('Product and variants saved successfully!');

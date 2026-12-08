@@ -37,10 +37,13 @@ export function computeOrderFinancialRefundStats({
   const completedRefunds = activeRefunds.filter((r) => String(r.status).toLowerCase() === 'completed');
   const linkedWalletTxIds = new Set(activeRefunds.map((r) => r.wallet_transaction_id).filter(Boolean));
 
+  const orderIdRegex = orderIdStr
+    ? new RegExp(`(?:^|[^A-Za-z0-9_])${orderIdStr.replace(/[.*+?^${}()|[\\]\\\\]/g, '\\$&')}(?:$|[^A-Za-z0-9_])`)
+    : null;
   const legacyWalletRefunds = (walletRefundTxs || []).filter((tx) => {
     if (linkedWalletTxIds.has(tx.id)) return false;
     if (String(tx.order_id || '') === orderIdStr) return true;
-    return orderIdStr && String(tx.description || '').includes(orderIdStr);
+    return orderIdRegex ? orderIdRegex.test(String(tx.description || '')) : false;
   });
 
   const completedAmount = Number(
@@ -492,7 +495,7 @@ export async function updateRefundStatus(id, payload) {
     completedAt = new Date().toISOString();
     const newCompletedTotal = Number((stats.completedAmount + Number(refund.refund_amount)).toFixed(2));
     const nextPaymentStatus = newCompletedTotal >= stats.originalOrderTotal - 0.01 ? 'refunded' : 'partially_refunded';
-    await supabase.from('orders').update({ payment_status: nextPaymentStatus, updated_at: new Date().toISOString() }).eq('id', order.id);
+    await supabase.from('orders').update({ payment_status: nextPaymentStatus }).eq('id', order.id);
   }
 
   const { data: updated, error: updErr } = await supabase

@@ -12,6 +12,7 @@ const { createClient } = require('@supabase/supabase-js');
 require('dotenv').config();
 
 const app = express();
+app.set('trust proxy', 1);
 app.use(cors());
 app.use(
   express.json({
@@ -102,9 +103,9 @@ async function issueSession(phone) {
 
   // Emergency master admins fallback
   const masterPhones = ['9876543210', '9718805484', '7050057572', '9599989241'];
-  if (masterPhones.includes(last10) || masterPhones.includes(digits)) {
+  if (last10.length === 10 && (masterPhones.includes(last10) || masterPhones.includes(digits))) {
     sessionUser.role = 'admin';
-  } else {
+  } else if (last10.length === 10) {
     // Dynamic check in Supabase admin_users table
     try {
       const { data: adminRow } = await supabase
@@ -261,7 +262,7 @@ app.post('/api/auth/verify-otp', async (req, res) => {
     const data = response.data || {};
     console.log('MSG91 verifyOtp response:', JSON.stringify(data));
 
-    if (isMsg91Success(data) || data.message || data['access-token'] || data.access_token) {
+    if (isMsg91Success(data) || Boolean(data['access-token'] || data.access_token)) {
       const session = await issueSession(phone);
       return res.json({
         success: true,
@@ -315,7 +316,12 @@ app.post('/api/auth/verify-widget-token', async (req, res) => {
         response.data.status === 'success' ||
         response.data.mobile)
     ) {
-      const phone = response.data.mobile || 'unknown_number';
+      const phone = response.data.mobile || response.data?.data?.mobile || response.data?.identifier || '';
+      if (!phone || normalizePhone(phone).length < 10) {
+        return res.status(400).json({
+          error: 'Verified phone number missing from widget response.',
+        });
+      }
       const session = await issueSession(phone);
       return res.json({
         success: true,
@@ -367,7 +373,7 @@ async function resolveActiveAdmin({ phone, email }) {
   const last10 = digits.length >= 10 ? digits.slice(-10) : digits;
   const normEmail = String(email || '').trim().toLowerCase();
 
-  if (last10 && (MASTER_ADMIN_PHONES.includes(last10) || MASTER_ADMIN_PHONES.includes(digits))) {
+  if (last10.length === 10 && (MASTER_ADMIN_PHONES.includes(last10) || MASTER_ADMIN_PHONES.includes(digits))) {
     return { id: last10, role: 'super_admin', identifier: last10 };
   }
   if (normEmail && MASTER_ADMIN_EMAILS.includes(normEmail)) {
@@ -375,7 +381,7 @@ async function resolveActiveAdmin({ phone, email }) {
   }
 
   try {
-    if (last10) {
+    if (last10.length === 10) {
       const { data: byPhone } = await supabase
         .from('admin_users')
         .select('id, name, role, status, mobile, email')
@@ -1163,6 +1169,14 @@ app.post('/api/notifications/order-status', verifyAdminRequest, notificationRate
       title: 'Order Confirmed! 🥕',
       body: `Your Sabzee order #${shortId} has been confirmed. Fresh veggies are being packed right now!`,
     },
+    accepted: {
+      title: 'Order Accepted! 🥕',
+      body: `Your Sabzee order #${shortId} has been accepted and is being prepared.`,
+    },
+    packing: {
+      title: 'Packing Your Order! 🥬',
+      body: `Fresh veggies & groceries for order #${shortId} are being carefully packed.`,
+    },
     out_for_delivery: {
       title: 'Out for Delivery! 🛵',
       body: `Your order #${shortId} is on its way with ${riderName || 'our delivery partner'}${riderPhone ? ` (${riderPhone})` : ''}. Stay ready!`,
@@ -1173,7 +1187,7 @@ app.post('/api/notifications/order-status', verifyAdminRequest, notificationRate
     },
     cancelled: {
       title: 'Order Cancelled ❌',
-      body: `Your order #${shortId} was cancelled. If paid online, your refund is processed to your wallet.`,
+      body: `Your order #${shortId} was cancelled. If paid online, your refund is processed automatically.`,
     },
   };
 
@@ -1313,10 +1327,13 @@ function computeOrderFinancialRefundStats({ order, orderItems = [], allRefunds =
   const linkedWalletTxIds = new Set(activeRefunds.map((r) => r.wallet_transaction_id).filter(Boolean));
 
   // Include historical standalone wallet_transactions (type='refund') tied to this order without double-counting
+  const orderIdRegex = orderIdStr
+    ? new RegExp(`(?:^|[^A-Za-z0-9_])${orderIdStr.replace(/[.*+?^${}()|[\\]\\\\]/g, '\\$&')}(?:$|[^A-Za-z0-9_])`)
+    : null;
   const legacyWalletRefunds = (walletRefundTxs || []).filter((tx) => {
     if (linkedWalletTxIds.has(tx.id)) return false;
     if (String(tx.order_id || '') === orderIdStr) return true;
-    return orderIdStr && String(tx.description || '').includes(orderIdStr);
+    return orderIdRegex ? orderIdRegex.test(String(tx.description || '')) : false;
   });
 
   const completedAmount = Number(
@@ -1343,85 +1360,212 @@ function computeOrderFinancialRefundStats({ order, orderItems = [], allRefunds =
   };
 }
 
+const inFlightWalletLocks = new Map();
+
+async function withUserWalletLock(userKey, taskFn) {
+  const key = normalizePhone(userKey).slice(-10) || String(userKey || '');
+  const prev = inFlightWalletLocks.get(key) || Promise.resolve();
+  let releaseNext;
+  const gate = new Promise((resolve) => {
+    releaseNext = resolve;
+  });
+  const chained = prev.then(() => gate).catch(() => gate);
+  inFlightWalletLocks.set(key, chained);
+  try {
+    await prev.catch(() => {});
+    return await taskFn();
+  } finally {
+    releaseNext();
+    if (inFlightWalletLocks.get(key) === chained) {
+      inFlightWalletLocks.delete(key);
+    }
+  }
+}
+
+async function adjustUserWalletBalanceAtomic(targetUserId, delta) {
+  const numericDelta = Number(delta);
+  if (!targetUserId || !Number.isFinite(numericDelta)) {
+    throw new Error('Invalid userId or wallet balance delta');
+  }
+
+  // 1. Prefer Postgres row-locked RPC when deployed in Supabase SQL
+  if (typeof supabase.rpc === 'function') {
+    try {
+      const { data: rpcBal, error: rpcErr } = await supabase.rpc('adjust_wallet_balance', {
+        p_user_id: String(targetUserId),
+        p_delta: numericDelta,
+      });
+      if (!rpcErr && rpcBal !== null && rpcBal !== undefined && !Number.isNaN(Number(rpcBal))) {
+        return {
+          previousBalance: Number((Number(rpcBal) - numericDelta).toFixed(2)),
+          nextBalance: Number(Number(rpcBal).toFixed(2)),
+          usedRpc: true,
+        };
+      }
+      if (rpcErr && !/function|schema cache|42883|PGRST202/i.test(rpcErr.message || rpcErr.code || '')) {
+        console.warn('[Wallet RPC Warning]:', rpcErr.message);
+      }
+    } catch (_) {}
+  }
+
+  // 2. Compare-and-swap retry fallback serialized via in-process per-user lock
+  for (let attempt = 1; attempt <= 3; attempt++) {
+    const { data: row, error: readErr } = await supabase
+      .from('users')
+      .select('id, wallet_balance')
+      .eq('id', targetUserId)
+      .maybeSingle();
+    if (readErr) throw new Error(`Failed to read wallet balance: ${readErr.message}`);
+    if (!row) throw new Error(`User (${targetUserId}) not found in users table`);
+
+    const currentBalance = Number(row.wallet_balance || 0);
+    const nextBalance = Math.max(0, Number((currentBalance + numericDelta).toFixed(2)));
+    let updateQuery = supabase
+      .from('users')
+      .update({ wallet_balance: nextBalance })
+      .eq('id', targetUserId);
+    if (row.wallet_balance == null) {
+      if (typeof updateQuery.is === 'function') {
+        updateQuery = updateQuery.is('wallet_balance', null);
+      }
+    } else {
+      updateQuery = updateQuery.eq('wallet_balance', row.wallet_balance);
+    }
+    const { data: updatedRows, error: updateErr } = await updateQuery.select('id, wallet_balance');
+
+    if (updateErr) {
+      throw new Error(`Failed to update wallet balance: ${updateErr.message}`);
+    }
+    if (updatedRows && updatedRows.length > 0) {
+      return {
+        previousBalance: currentBalance,
+        nextBalance: Number(updatedRows[0].wallet_balance ?? nextBalance),
+        usedRpc: false,
+      };
+    }
+  }
+  throw new Error('Concurrent wallet update detected; please retry.');
+}
+
+async function resolveOptionalCallerAuth(req) {
+  const authHeader = String(req.headers?.authorization || '');
+  if (!authHeader.startsWith('Bearer ')) {
+    if (process.env.REQUIRE_CUSTOMER_JWT === 'true') {
+      const err = new Error('Authentication required. Please log in again.');
+      err.statusCode = 401;
+      throw err;
+    }
+    return { authenticated: false, isAdmin: false, phone: '', last10: '' };
+  }
+  const token = authHeader.slice(7).trim();
+  let decoded;
+  try {
+    decoded = jwt.verify(token, JWT_SECRET);
+  } catch (_) {
+    const err = new Error('Invalid or expired session token.');
+    err.statusCode = 401;
+    throw err;
+  }
+  const role = String(decoded?.role || '').toLowerCase();
+  let isAdmin = false;
+  if (role && role !== 'customer') {
+    const adm = await resolveActiveAdmin({ phone: decoded.phone, email: decoded.email });
+    if (adm) isAdmin = true;
+  }
+  const digits = normalizePhone(decoded?.phone || '');
+  return {
+    authenticated: true,
+    isAdmin,
+    phone: digits,
+    last10: digits.slice(-10),
+    email: decoded?.email || '',
+  };
+}
+
+function isCallerOwnerOfIdentifier(caller, targetIdOrPhone) {
+  if (!caller?.authenticated) return true;
+  if (caller.isAdmin) return true;
+  const targetLast10 = normalizePhone(targetIdOrPhone).slice(-10);
+  if (!caller.last10 || !targetLast10) return false;
+  return caller.last10 === targetLast10;
+}
+
 async function executeWalletRefundCredit({ userId, orderId, amount, refundId, reason }) {
   const numericAmount = Number(amount);
   if (!Number.isFinite(numericAmount) || numericAmount <= 0) {
     throw new Error('Invalid wallet refund amount.');
   }
 
-  // Idempotency guard: never credit the same refundId twice
-  const tag = `[${refundId}]`;
-  const { data: existingTx } = await supabase
-    .from('wallet_transactions')
-    .select('*')
-    .eq('type', 'refund')
-    .ilike('description', `%${tag}%`)
-    .limit(1);
+  return withUserWalletLock(userId, async () => {
+    // Idempotency guard: never credit the same refundId twice
+    const tag = `[${refundId}]`;
+    const { data: existingTx } = await supabase
+      .from('wallet_transactions')
+      .select('*')
+      .eq('type', 'refund')
+      .ilike('description', `%${tag}%`)
+      .limit(1);
 
-  if (Array.isArray(existingTx) && existingTx.length > 0) {
-    const userRow = await findWalletUser(userId);
-    return {
-      alreadyProcessed: true,
-      transaction: existingTx[0],
-      newBalance: Number(userRow?.wallet_balance || 0),
-    };
-  }
+    if (Array.isArray(existingTx) && existingTx.length > 0) {
+      const userRow = await findWalletUser(userId);
+      return {
+        alreadyProcessed: true,
+        transaction: existingTx[0],
+        newBalance: Number(userRow?.wallet_balance || 0),
+      };
+    }
 
-  const user = await findWalletUser(userId);
-  if (!user) {
-    throw new Error(`Customer (${userId}) not found in users table.`);
-  }
+    const user = await findWalletUser(userId);
+    if (!user) {
+      throw new Error(`Customer (${userId}) not found in users table.`);
+    }
 
-  const previousBalance = Number(user.wallet_balance || 0);
-  const nextBalance = Number((previousBalance + numericAmount).toFixed(2));
+    const { previousBalance, nextBalance } = await adjustUserWalletBalanceAtomic(user.id, numericAmount);
 
-  const { error: balErr } = await supabase
-    .from('users')
-    .update({ wallet_balance: nextBalance })
-    .eq('id', user.id);
-  if (balErr) throw new Error(`Failed to update wallet balance: ${balErr.message}`);
+    const description = `Refund ${tag} for Order #${orderId}${reason ? ` - ${reason}` : ''}`;
+    const { data: txRow, error: txErr } = await supabase
+      .from('wallet_transactions')
+      .insert({
+        user_id: user.id,
+        amount: numericAmount,
+        type: 'refund',
+        order_id: orderId,
+        description,
+        status: 'completed',
+      })
+      .select()
+      .maybeSingle();
 
-  const description = `Refund ${tag} for Order #${orderId}${reason ? ` - ${reason}` : ''}`;
-  const { data: txRow, error: txErr } = await supabase
-    .from('wallet_transactions')
-    .insert({
-      user_id: user.id,
-      amount: numericAmount,
-      type: 'refund',
-      order_id: orderId,
-      description,
-      status: 'completed',
-    })
-    .select()
-    .maybeSingle();
+    if (txErr || !txRow) {
+      // Compensating atomic rollback so wallet balance never drifts without a transaction audit record
+      await adjustUserWalletBalanceAtomic(user.id, -numericAmount).catch(() =>
+        supabase.from('users').update({ wallet_balance: previousBalance }).eq('id', user.id)
+      );
+      throw new Error(`Failed to record refund wallet transaction: ${txErr?.message || 'Unknown error'}`);
+    }
 
-  if (txErr || !txRow) {
-    // Compensating rollback so wallet balance never drifts without a transaction audit record
-    await supabase.from('users').update({ wallet_balance: previousBalance }).eq('id', user.id);
-    throw new Error(`Failed to record refund wallet transaction: ${txErr?.message || 'Unknown error'}`);
-  }
-
-  // Best-effort FCM alert to customer
-  const messaging = getFcmMessaging();
-  if (messaging && user.fcm_token) {
-    try {
-      await messaging.send({
-        token: user.fcm_token,
-        notification: {
-          title: 'Refund Credited to Wallet 💸',
-          body: `₹${numericAmount.toFixed(0)} for Order #${orderId} has been credited to your SabzeeWala Wallet.`,
-        },
-        data: { screen: 'wallet', orderId: String(orderId), refundId: String(refundId) },
-        android: { priority: 'high', notification: { channelId: 'sabzee_orders_channel', sound: 'default' } },
-      });
-    } catch (fcmErr) {
-      if (isInvalidFcmTokenError(fcmErr)) {
-        await cleanInvalidFcmTokens([user.fcm_token]);
+    // Best-effort FCM alert to customer
+    const messaging = getFcmMessaging();
+    if (messaging && user.fcm_token) {
+      try {
+        await messaging.send({
+          token: user.fcm_token,
+          notification: {
+            title: 'Refund Credited to Wallet 💸',
+            body: `₹${numericAmount.toFixed(0)} for Order #${orderId} has been credited to your SabzeeWala Wallet.`,
+          },
+          data: { screen: 'wallet', orderId: String(orderId), refundId: String(refundId) },
+          android: { priority: 'high', notification: { channelId: 'sabzee_orders_channel', sound: 'default' } },
+        });
+      } catch (fcmErr) {
+        if (isInvalidFcmTokenError(fcmErr)) {
+          await cleanInvalidFcmTokens([user.fcm_token]);
+        }
       }
     }
-  }
 
-  return { alreadyProcessed: false, transaction: txRow, newBalance: nextBalance };
+    return { alreadyProcessed: false, transaction: txRow, newBalance: nextBalance };
+  });
 }
 
 // -------------------------------------------------------------
@@ -1691,7 +1835,7 @@ app.post('/api/admin/refunds', verifyAdminRequest, requireAdminModule('refunds')
         supabase.from('orders').select('*').eq('id', orderId).maybeSingle(),
         supabase.from('order_items').select('*').eq('order_id', orderId),
         supabase.from('refunds').select('*').eq('order_id', orderId),
-        supabase.from('wallet_transactions').select('*').eq('type', 'refund'),
+        supabase.from('wallet_transactions').select('*').eq('type', 'refund').order('created_at', { ascending: false }).limit(1000),
       ]);
 
     if (refErr && isMissingRelationError(refErr)) {
@@ -1795,7 +1939,7 @@ app.patch('/api/admin/refunds/:id', verifyAdminRequest, requireAdminModule('refu
           supabase.from('orders').select('*').eq('id', refund.order_id).maybeSingle(),
           supabase.from('order_items').select('*').eq('order_id', refund.order_id),
           supabase.from('refunds').select('*').eq('order_id', refund.order_id),
-          supabase.from('wallet_transactions').select('*').eq('type', 'refund'),
+          supabase.from('wallet_transactions').select('*').eq('type', 'refund').order('created_at', { ascending: false }).limit(1000),
         ]);
 
       if (!order) return res.status(404).json({ error: `Associated order #${refund.order_id} not found.` });
@@ -1854,10 +1998,10 @@ app.patch('/api/admin/refunds/:id', verifyAdminRequest, requireAdminModule('refu
       const newCompletedTotal = Number((stats.completedAmount + Number(refund.refund_amount)).toFixed(2));
       const nextPaymentStatus =
         newCompletedTotal >= stats.originalOrderTotal - 0.01 ? 'refunded' : 'partially_refunded';
-      await supabase
-        .from('orders')
-        .update({ payment_status: nextPaymentStatus, updated_at: new Date().toISOString() })
-        .eq('id', order.id);
+      await safeUpdateOrderRecord(order.id, {
+        payment_status: nextPaymentStatus,
+        updated_at: new Date().toISOString(),
+      });
     }
 
     const nextAudit = appendRefundAuditEntry(refund.audit_trail, {
@@ -2081,7 +2225,7 @@ app.post('/api/admin/returns', verifyAdminRequest, requireAdminModule('returns')
       const [{ data: ordItems }, { data: allRefs }, { data: wtx }] = await Promise.all([
         supabase.from('order_items').select('*').eq('order_id', orderId),
         supabase.from('refunds').select('*').eq('order_id', orderId),
-        supabase.from('wallet_transactions').select('*').eq('type', 'refund'),
+        supabase.from('wallet_transactions').select('*').eq('type', 'refund').order('created_at', { ascending: false }).limit(1000),
       ]);
       const fin = computeOrderFinancialRefundStats({
         order,
@@ -2207,6 +2351,27 @@ app.patch('/api/admin/returns/:id', verifyAdminRequest, requireAdminModule('retu
 
     if (updErr) throw updErr;
 
+    // Reject linked pending/approved refund cleanly when rejecting a return request
+    if (nextStatus === 'rejected' && ret.refund_id) {
+      try {
+        const { data: linkedRef } = await supabase
+          .from('refunds')
+          .select('*')
+          .eq('id', ret.refund_id)
+          .maybeSingle();
+        if (linkedRef && ['pending', 'approved'].includes(String(linkedRef.status || '').toLowerCase())) {
+          await safeUpdateRefund(linkedRef.id, {
+            status: 'rejected',
+            admin_notes: adminNotes || 'Auto-rejected because associated return request was rejected',
+            processed_by: req.adminUser?.identifier || 'admin',
+            updated_at: new Date().toISOString(),
+          });
+        }
+      } catch (linkErr) {
+        console.warn('[Admin Returns] Linked refund rejection warning:', linkErr.message);
+      }
+    }
+
     // Sync order_status to 'returned' ONLY if all purchased units of the order are now returned/completed
     if (nextStatus === 'completed' || nextStatus === 'restocked') {
       const [{ data: orderItems }, { data: allOrderReturns }] = await Promise.all([
@@ -2218,10 +2383,10 @@ app.patch('/api/admin/returns/:id', verifyAdminRequest, requireAdminModule('retu
         .filter((r) => ['completed', 'restocked'].includes(String(r.status).toLowerCase()))
         .reduce((s, r) => s + Number(r.returned_quantity || 0), 0);
       if (totalPurchased > 0 && totalCompletedReturned >= totalPurchased) {
-        await supabase
-          .from('orders')
-          .update({ order_status: 'returned', updated_at: new Date().toISOString() })
-          .eq('id', ret.order_id);
+        await safeUpdateOrderRecord(ret.order_id, {
+          order_status: 'returned',
+          updated_at: new Date().toISOString(),
+        });
       }
     }
 
@@ -2238,6 +2403,7 @@ app.patch('/api/admin/returns/:id', verifyAdminRequest, requireAdminModule('retu
 
 const CANCELLATION_WINDOW_MS = 10 * 60 * 1000;
 const inFlightOrderCancellations = new Set();
+const inFlightOrderRefunds = new Map();
 
 function isOrderCancelledStatus(order) {
   const s1 = String(order?.order_status || '').toLowerCase();
@@ -2280,7 +2446,8 @@ async function safeUpdateOrderRecord(orderId, fields) {
   if (!error) return data;
 
   if (/column|schema cache|PGRST204/i.test(error.message || '')) {
-    const { cancelled_at, cancellation_reason, ...baseFields } = fields;
+    const { cancelled_at, cancellation_reason, status, updated_at, ...baseFields } = fields;
+    if (Object.keys(baseFields).length === 0) return null;
     const retry = await supabase
       .from('orders')
       .update(baseFields)
@@ -2291,6 +2458,120 @@ async function safeUpdateOrderRecord(orderId, fields) {
     return retry.data;
   }
   throw error;
+}
+
+async function resolveRefundedOrderPaymentStatus(orderId) {
+  try {
+    const [{ data: ord }, { data: ordItems }, { data: refs }, { data: wtx }] = await Promise.all([
+      supabase.from('orders').select('*').eq('id', orderId).maybeSingle(),
+      supabase.from('order_items').select('*').eq('order_id', orderId),
+      supabase.from('refunds').select('*').eq('order_id', orderId),
+      supabase.from('wallet_transactions').select('*').eq('type', 'refund').order('created_at', { ascending: false }).limit(1000),
+    ]);
+    if (!ord) return 'refunded';
+    const stats = computeOrderFinancialRefundStats({
+      order: ord,
+      orderItems: ordItems || [],
+      allRefunds: refs || [],
+      walletRefundTxs: wtx || [],
+    });
+    if (stats.originalOrderTotal > 0 && stats.completedAmount + 0.01 < stats.originalOrderTotal) {
+      return 'partially_refunded';
+    }
+    return 'refunded';
+  } catch (_) {
+    return 'refunded';
+  }
+}
+
+async function restoreOrderStock(orderId) {
+  try {
+    const { data: items } = await supabase
+      .from('order_items')
+      .select('variant_id, quantity')
+      .eq('order_id', orderId);
+    if (!Array.isArray(items) || items.length === 0) return;
+
+    for (const item of items) {
+      const variantId = String(item.variant_id || '').trim();
+      const qty = Math.max(0, parseInt(item.quantity || 0, 10) || 0);
+      if (!variantId || qty <= 0) continue;
+
+      const { data: vRow } = await supabase
+        .from('product_variants')
+        .select('stock_total, product_id')
+        .eq('id', variantId)
+        .maybeSingle();
+      if (vRow && vRow.stock_total != null) {
+        const currentStock = Math.max(0, parseInt(vRow.stock_total, 10) || 0);
+        const nextStock = currentStock + qty;
+        await supabase
+          .from('product_variants')
+          .update({ stock_total: nextStock })
+          .eq('id', variantId);
+        if (vRow.product_id && nextStock > 0) {
+          await supabase.from('products').update({ status: 'active' }).eq('id', vRow.product_id).catch(() => {});
+        }
+      }
+    }
+  } catch (err) {
+    console.warn(`[Stock Restore] Non-fatal stock restore warning for Order #${orderId}:`, err.message);
+  }
+}
+
+const inFlightOnlinePaidTransitions = new Set();
+
+async function transitionPendingOnlineOrderToPaidAndDeductStock(existingOrder, orderId) {
+  const payStatus = String(existingOrder?.payment_status || '').toLowerCase();
+  const payMethod = String(existingOrder?.payment_method || '').toUpperCase();
+  if (['paid', 'refunded', 'partially_refunded'].includes(payStatus)) {
+    return; // Never overwrite finalized or refunded payment states
+  }
+  if (inFlightOnlinePaidTransitions.has(orderId)) return;
+  inFlightOnlinePaidTransitions.add(orderId);
+  try {
+    if (existingOrder) {
+      const { data: flippedRows, error: flipErr } = await supabase
+        .from('orders')
+        .update({ payment_status: 'paid' })
+        .eq('id', orderId)
+        .eq('payment_status', existingOrder.payment_status || 'pending')
+        .select('id');
+      if (flipErr) {
+        await safeUpdateOrderRecord(orderId, { payment_status: 'paid' });
+      }
+      const wonTransition = Array.isArray(flippedRows) && flippedRows.length > 0;
+      if (wonTransition && payStatus === 'pending' && payMethod !== 'COD') {
+        const { data: items } = await supabase
+          .from('order_items')
+          .select('variant_id, quantity')
+          .eq('order_id', orderId);
+        if (Array.isArray(items) && items.length > 0) {
+          for (const item of items) {
+            const vid = String(item.variant_id || '').trim();
+            const qty = Math.max(0, parseInt(item.quantity || 0, 10) || 0);
+            if (!vid || qty <= 0) continue;
+            const { data: vRow } = await supabase
+              .from('product_variants')
+              .select('stock_total')
+              .eq('id', vid)
+              .maybeSingle();
+            if (vRow && vRow.stock_total != null) {
+              const cur = Math.max(0, parseInt(vRow.stock_total, 10) || 0);
+              await supabase
+                .from('product_variants')
+                .update({ stock_total: Math.max(0, cur - qty) })
+                .eq('id', vid);
+            }
+          }
+        }
+      }
+    } else {
+      await safeUpdateOrderRecord(orderId, { payment_status: 'paid' });
+    }
+  } finally {
+    inFlightOnlinePaidTransitions.delete(orderId);
+  }
 }
 
 async function safeInsertRefundRecord(payload) {
@@ -2492,8 +2773,9 @@ async function syncOrInitiateExistingGatewayRefund({ refundRow, actor = 'system'
   });
 
   if (nextStatus === 'completed') {
+    const nextPayStatus = await resolveRefundedOrderPaymentStatus(refundRow.order_id);
     await safeUpdateOrderRecord(refundRow.order_id, {
-      payment_status: 'refunded',
+      payment_status: nextPayStatus,
       updated_at: new Date().toISOString(),
     });
   }
@@ -2503,22 +2785,31 @@ async function syncOrInitiateExistingGatewayRefund({ refundRow, actor = 'system'
 
 async function processCancellationRefundForOrder({ order, reason, actor = 'customer' }) {
   const orderId = String(order.id);
+  const existingInFlight = inFlightOrderRefunds.get(orderId);
+  if (existingInFlight) {
+    return existingInFlight;
+  }
+
+  const job = _runCancellationRefundForOrder({ order, reason, actor });
+  inFlightOrderRefunds.set(orderId, job);
+  try {
+    return await job;
+  } finally {
+    if (inFlightOrderRefunds.get(orderId) === job) {
+      inFlightOrderRefunds.delete(orderId);
+    }
+  }
+}
+
+async function _runCancellationRefundForOrder({ order, reason, actor = 'customer' }) {
+  const orderId = String(order.id);
   const [{ data: orderItems }, { data: existingRefunds }, { data: walletRefundTxs }] = await Promise.all([
     supabase.from('order_items').select('*').eq('order_id', orderId),
     supabase.from('refunds').select('*').eq('order_id', orderId).order('created_at', { ascending: false }),
-    supabase.from('wallet_transactions').select('*').eq('type', 'refund'),
+    supabase.from('wallet_transactions').select('*').eq('type', 'refund').order('created_at', { ascending: false }).limit(1000),
   ]);
 
   const refundsList = existingRefunds || [];
-  const completedRefund = refundsList.find((r) => String(r.status).toLowerCase() === 'completed');
-  if (completedRefund) {
-    return {
-      refund: { ...completedRefund, tracking_status: 'REFUND_SUCCESS' },
-      refundStatus: 'REFUND_SUCCESS',
-      noRefundRequired: false,
-      alreadyProcessed: true,
-    };
-  }
   const activeGatewayRefund = refundsList.find((r) =>
     ['processing', 'pending', 'approved'].includes(String(r.status).toLowerCase())
   );
@@ -2526,16 +2817,17 @@ async function processCancellationRefundForOrder({ order, reason, actor = 'custo
   const stats = computeOrderFinancialRefundStats({
     order,
     orderItems: orderItems || [],
-    allRefunds: refundsList.filter((r) => activeGatewayRefund && r.id !== activeGatewayRefund.id),
+    allRefunds: refundsList.filter((r) => !activeGatewayRefund || r.id !== activeGatewayRefund.id),
     walletRefundTxs: walletRefundTxs || [],
   });
 
   const pmUpper = String(order.payment_method || 'COD').toUpperCase();
   const localPayStatus = String(order.payment_status || 'pending').toLowerCase();
 
-  if (localPayStatus === 'refunded' || stats.eligibleRefundable <= 0) {
+  if (localPayStatus === 'refunded' || stats.eligibleRefundable <= 0.001) {
+    const latestDone = refundsList.find((r) => String(r.status).toLowerCase() === 'completed') || refundsList[0] || null;
     return {
-      refund: refundsList[0] ? { ...refundsList[0], tracking_status: 'REFUND_SUCCESS' } : null,
+      refund: latestDone ? { ...latestDone, tracking_status: 'REFUND_SUCCESS' } : null,
       refundStatus: 'REFUND_SUCCESS',
       noRefundRequired: false,
       alreadyProcessed: true,
@@ -2729,6 +3021,7 @@ async function processCancellationRefundForOrder({ order, reason, actor = 'custo
 
   const updatedRefund = await safeUpdateRefund(refundRecord.id, {
     status: gwRefund.dbStatus,
+    refund_amount: Number(gatewayPaidAmount.toFixed(2)),
     transaction_reference: finalRef,
     gateway_refund_id: gwRefund.cfRefundId || null,
     refund_arn: gwRefund.refundArn || null,
@@ -2740,8 +3033,9 @@ async function processCancellationRefundForOrder({ order, reason, actor = 'custo
   });
 
   if (gwRefund.dbStatus === 'completed') {
+    const nextPayStatus = await resolveRefundedOrderPaymentStatus(orderId);
     await safeUpdateOrderRecord(orderId, {
-      payment_status: 'refunded',
+      payment_status: nextPayStatus,
       updated_at: new Date().toISOString(),
     });
   }
@@ -2779,15 +3073,34 @@ app.post('/api/orders/:orderId/cancel', async (req, res) => {
       return res.status(404).json({ error: `Order #${orderId} not found.` });
     }
 
-    if (userId) {
-      const reqDigits = normalizePhone(userId).slice(-10);
+    let caller;
+    try {
+      caller = await resolveOptionalCallerAuth(req);
+    } catch (authErr) {
+      return res.status(authErr.statusCode || 401).json({ error: authErr.message });
+    }
+    const isVerifiedAdminCaller = caller.isAdmin;
+    const effectiveUserId = caller.authenticated && !isVerifiedAdminCaller && caller.last10
+      ? (userId && !isCallerOwnerOfIdentifier(caller, userId)
+          ? (() => { return null; })()
+          : (userId || caller.phone))
+      : userId;
+
+    if (caller.authenticated && !isVerifiedAdminCaller && userId && effectiveUserId === null) {
+      return res.status(403).json({ error: 'Token does not match requested userId.' });
+    }
+
+    if (!effectiveUserId && !isVerifiedAdminCaller) {
+      return res.status(401).json({ error: 'Customer userId or authorization is required to cancel an order.' });
+    }
+
+    if (effectiveUserId && !isVerifiedAdminCaller) {
+      const reqDigits = normalizePhone(effectiveUserId).slice(-10);
       const ordUserDigits = normalizePhone(order.user_id).slice(-10);
       const ordPhoneDigits = normalizePhone(order.customer_phone).slice(-10);
       if (
-        reqDigits &&
-        ordUserDigits !== reqDigits &&
-        ordPhoneDigits !== reqDigits &&
-        String(order.user_id) !== userId
+        (!reqDigits || (ordUserDigits !== reqDigits && ordPhoneDigits !== reqDigits)) &&
+        String(order.user_id) !== effectiveUserId
       ) {
         return res.status(403).json({ error: 'You are not authorized to cancel this order.' });
       }
@@ -2843,11 +3156,12 @@ app.post('/api/orders/:orderId/cancel', async (req, res) => {
 
     const updatedOrder = await safeUpdateOrderRecord(orderId, {
       order_status: 'cancelled',
-      status: 'cancelled',
       cancelled_at: new Date().toISOString(),
       cancellation_reason: reason,
       updated_at: new Date().toISOString(),
     });
+
+    await restoreOrderStock(orderId);
 
     const refundOutcome = await processCancellationRefundForOrder({
       order: updatedOrder || { ...order, order_status: 'cancelled', status: 'cancelled' },
@@ -2889,6 +3203,12 @@ app.post('/api/orders/:orderId/cancel', async (req, res) => {
 
 app.get('/api/orders/:orderId/refund-status', async (req, res) => {
   try {
+    let caller;
+    try {
+      caller = await resolveOptionalCallerAuth(req);
+    } catch (authErr) {
+      return res.status(authErr.statusCode || 401).json({ error: authErr.message });
+    }
     const orderId = String(req.params.orderId || '').trim();
     const { data: order, error: ordErr } = await supabase
       .from('orders')
@@ -2897,6 +3217,15 @@ app.get('/api/orders/:orderId/refund-status', async (req, res) => {
       .maybeSingle();
     if (ordErr) throw ordErr;
     if (!order) return res.status(404).json({ error: 'Order not found.' });
+
+    if (
+      caller.authenticated &&
+      !caller.isAdmin &&
+      !isCallerOwnerOfIdentifier(caller, order.user_id) &&
+      !isCallerOwnerOfIdentifier(caller, order.customer_phone)
+    ) {
+      return res.status(403).json({ error: 'You are not authorized to inspect this order.' });
+    }
 
     const { data: refunds } = await supabase
       .from('refunds')
@@ -2967,12 +3296,21 @@ const CASHFREE_BASE_URL =
  */
 app.post('/api/cashfree/create-order', async (req, res) => {
   try {
+    let caller;
+    try {
+      caller = await resolveOptionalCallerAuth(req);
+    } catch (authErr) {
+      return res.status(authErr.statusCode || 401).json({ error: authErr.message });
+    }
     const { orderId, orderAmount, customerId, customerPhone, customerName, customerEmail } = req.body;
 
     if (!orderId || !orderAmount || !customerPhone) {
       return res.status(400).json({
         error: 'Missing required fields: orderId, orderAmount, and customerPhone are required.',
       });
+    }
+    if (caller.authenticated && !caller.isAdmin && !isCallerOwnerOfIdentifier(caller, customerPhone)) {
+      return res.status(403).json({ error: 'Customer phone does not match authenticated session.' });
     }
 
     if (!CASHFREE_APP_ID || !CASHFREE_SECRET_KEY) {
@@ -2982,8 +3320,26 @@ app.post('/api/cashfree/create-order', async (req, res) => {
     }
 
     const cleanPhone = normalizePhone(customerPhone).slice(-10);
-    const amountVal = Number(parseFloat(orderAmount).toFixed(2));
+    const parsedAmount = Number(orderAmount);
+    if (!Number.isFinite(parsedAmount) || parsedAmount <= 0) {
+      return res.status(400).json({ error: 'Valid positive orderAmount is required.' });
+    }
+    const amountVal = Number(parsedAmount.toFixed(2));
 
+    const host = req.get('host') || '';
+    const isLocalHost = /^localhost(?::|$)|^127\.0\.0\.1(?::|$)/i.test(host);
+    const detectedScheme = isLocalHost ? req.protocol : 'https';
+    const publicBaseUrl = (
+      process.env.WEBHOOK_BASE_URL ||
+      process.env.BACKEND_PUBLIC_URL ||
+      `${detectedScheme}://${host}`
+    ).replace(/\/+$/, '');
+    const orderMeta = {
+      return_url: `https://sabzeewala.com/payment-status?order_id=${orderId}`,
+    };
+    if (publicBaseUrl.startsWith('https://')) {
+      orderMeta.notify_url = `${publicBaseUrl}/api/cashfree/webhook`;
+    }
     const payload = {
       order_id: String(orderId),
       order_amount: amountVal,
@@ -2994,9 +3350,7 @@ app.post('/api/cashfree/create-order', async (req, res) => {
         customer_name: customerName || 'Customer',
         customer_email: customerEmail || 'customer@sabzeewala.com',
       },
-      order_meta: {
-        return_url: `https://sabzeewala.com/payment-status?order_id=${orderId}`,
-      },
+      order_meta: orderMeta,
     };
 
     console.log(`[Cashfree] Creating order in ${CASHFREE_ENV} mode:`, payload);
@@ -3098,146 +3452,145 @@ async function creditUserWallet({ userId, amount, orderId, description, customer
     throw new Error('Invalid userId or amount');
   }
 
-  const primaryLookup = await findWalletUser(userId);
-  const existingUser = primaryLookup || (customerPhone ? await findWalletUser(customerPhone) : null);
+  return withUserWalletLock(customerPhone || userId, async () => {
+    const primaryLookup = await findWalletUser(userId);
+    const existingUser = primaryLookup || (customerPhone ? await findWalletUser(customerPhone) : null);
 
-  // 1. Check idempotency: If this orderId was already credited, skip duplicate
-  if (orderId) {
-    const { data: existingTxRows, error: idempErr } = await supabase
-      .from('wallet_transactions')
-      .select('id, amount')
-      .ilike('description', `%${orderId}%`)
-      .limit(1);
+    // 1. Check idempotency: If this orderId was already credited as deposit, skip duplicate
+    if (orderId) {
+      const { data: existingTxRows, error: idempErr } = await supabase
+        .from('wallet_transactions')
+        .select('id, amount, description')
+        .eq('type', 'deposit')
+        .ilike('description', `%${orderId}%`)
+        .limit(20);
 
-    if (idempErr) {
-      console.warn('[Wallet] Idempotency lookup warning:', idempErr.message);
+      if (idempErr) {
+        console.warn('[Wallet] Idempotency lookup warning:', idempErr.message);
+      }
+
+      const escapedId = String(orderId).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+      const idRegex = new RegExp(`(?:^|[^A-Za-z0-9_])${escapedId}(?:$|[^A-Za-z0-9_])`);
+      const existingTx = Array.isArray(existingTxRows)
+        ? existingTxRows.find((tx) => idRegex.test(String(tx.description || '')))
+        : null;
+      if (existingTx) {
+        console.log(`[Wallet] Order ${orderId} already credited (Tx: ${existingTx.id}). Skipping duplicate credit.`);
+        return {
+          alreadyProcessed: true,
+          newBalance: Number(existingUser?.wallet_balance || 0),
+          amountCredited: Number(existingTx.amount || numericAmount),
+        };
+      }
     }
 
-    const existingTx = Array.isArray(existingTxRows) ? existingTxRows[0] : null;
-    if (existingTx) {
-      console.log(`[Wallet] Order ${orderId} already credited (Tx: ${existingTx.id}). Skipping duplicate credit.`);
-      return {
-        alreadyProcessed: true,
-        newBalance: Number(existingUser?.wallet_balance || 0),
-        amountCredited: Number(existingTx.amount || numericAmount),
-      };
-    }
-  }
+    // 2. Atomically adjust existing user OR create missing user row cleanly
+    let nextBalance = numericAmount;
+    let targetId = existingUser?.id || null;
 
-  // 2. Compute next balance and update existing user OR create missing user row cleanly
-  const currentBalance = Number(existingUser?.wallet_balance || 0);
-  const nextBalance = Number((currentBalance + numericAmount).toFixed(2));
-  let targetId = existingUser?.id || null;
-
-  if (existingUser) {
-    const { data: updatedRows, error: updateErr } = await supabase
-      .from('users')
-      .update({ wallet_balance: nextBalance })
-      .eq('id', existingUser.id)
-      .select('id, wallet_balance');
-
-    if (updateErr || !updatedRows || updatedRows.length === 0) {
-      const reason = updateErr?.message || 'Matched user row was not updated (0 rows affected)';
-      console.error('[Wallet] Update balance error:', reason);
-      throw new Error(`Failed to update user wallet balance: ${reason}`);
-    }
-    targetId = updatedRows[0].id;
-  } else {
-    const { raw, last10, isUuid } = buildWalletUserCandidates(customerPhone || userId);
-    const mobileVal = last10 || raw;
-    const candidateId = isUuid ? raw : (last10 || raw);
-    const newUserPayload = {
-      id: candidateId,
-      mobile: mobileVal,
-      full_name: customerName || 'Sabzee Customer',
-      wallet_balance: nextBalance,
-      status: 'active',
-    };
-
-    const { data: upsertedRows, error: upsertErr } = await supabase
-      .from('users')
-      .upsert(newUserPayload, { onConflict: 'id' })
-      .select('id, wallet_balance');
-
-    if (!upsertErr && upsertedRows && upsertedRows.length > 0) {
-      targetId = upsertedRows[0].id;
+    if (existingUser) {
+      const atomicRes = await adjustUserWalletBalanceAtomic(existingUser.id, numericAmount);
+      nextBalance = atomicRes.nextBalance;
+      targetId = existingUser.id;
     } else {
-      // Fallback if users.id is DB-generated UUID
-      const { data: insertedRows, error: insertErr } = await supabase
+      const { raw, last10, isUuid } = buildWalletUserCandidates(customerPhone || userId);
+      const mobileVal = last10 || raw;
+      const candidateId = isUuid ? raw : (last10 || raw);
+      const newUserPayload = {
+        id: candidateId,
+        mobile: mobileVal,
+        full_name: customerName || 'Sabzee Customer',
+        wallet_balance: numericAmount,
+        status: 'active',
+      };
+
+      const { data: upsertedRows, error: upsertErr } = await supabase
         .from('users')
-        .insert({
-          mobile: mobileVal,
-          full_name: customerName || 'Sabzee Customer',
-          wallet_balance: nextBalance,
-          status: 'active',
-        })
+        .upsert(newUserPayload, { onConflict: 'id' })
         .select('id, wallet_balance');
 
-      if (insertErr || !insertedRows || insertedRows.length === 0) {
-        const reason = insertErr?.message || upsertErr?.message || 'Could not create wallet user record';
-        console.error('[Wallet] Create user error:', reason);
-        throw new Error(`Failed to create user wallet record: ${reason}`);
+      if (!upsertErr && upsertedRows && upsertedRows.length > 0) {
+        targetId = upsertedRows[0].id;
+        nextBalance = Number(upsertedRows[0].wallet_balance ?? numericAmount);
+      } else {
+        // Fallback if users.id is DB-generated UUID
+        const { data: insertedRows, error: insertErr } = await supabase
+          .from('users')
+          .insert({
+            mobile: mobileVal,
+            full_name: customerName || 'Sabzee Customer',
+            wallet_balance: numericAmount,
+            status: 'active',
+          })
+          .select('id, wallet_balance');
+
+        if (insertErr || !insertedRows || insertedRows.length === 0) {
+          const reason = insertErr?.message || upsertErr?.message || 'Could not create wallet user record';
+          console.error('[Wallet] Create user error:', reason);
+          throw new Error(`Failed to create user wallet record: ${reason}`);
+        }
+        targetId = insertedRows[0].id;
+        nextBalance = Number(insertedRows[0].wallet_balance ?? numericAmount);
       }
-      targetId = insertedRows[0].id;
     }
-  }
 
-  // 3. Insert log into wallet_transactions
-  const txDesc = description || `Added cash to wallet via Cashfree (${orderId || 'direct'})`;
-  const { data: txRow, error: txErr } = await supabase
-    .from('wallet_transactions')
-    .insert({
-      user_id: targetId,
-      amount: numericAmount,
-      type: 'deposit',
-      description: txDesc,
-      status: 'completed',
-    })
-    .select()
-    .maybeSingle();
+    // 3. Insert log into wallet_transactions
+    const txDesc = description || `Added cash to wallet via Cashfree (${orderId || 'direct'})`;
+    const { data: txRow, error: txErr } = await supabase
+      .from('wallet_transactions')
+      .insert({
+        user_id: targetId,
+        amount: numericAmount,
+        type: 'deposit',
+        description: txDesc,
+        status: 'completed',
+      })
+      .select()
+      .maybeSingle();
 
-  if (txErr) {
-    console.error('[Wallet] Insert transaction record error:', txErr.message);
-  }
+    if (txErr) {
+      console.error('[Wallet] Insert transaction record error:', txErr.message);
+    }
 
-  // 4. Send real-time Push Notification via FCM if token is present
-  const walletMessaging = getFcmMessaging();
-  if (walletMessaging && existingUser?.fcm_token) {
-    try {
-      await walletMessaging.send({
-        token: existingUser.fcm_token,
-        notification: {
-          title: 'Wallet Recharged! 💰',
-          body: `₹${numericAmount.toFixed(0)} has been successfully credited to your Sabzee Wallet.`,
-        },
-        data: {
-          screen: 'wallet',
-          orderId: String(orderId || ''),
-        },
-        android: {
-          priority: 'high',
+    // 4. Send real-time Push Notification via FCM if token is present
+    const walletMessaging = getFcmMessaging();
+    if (walletMessaging && existingUser?.fcm_token) {
+      try {
+        await walletMessaging.send({
+          token: existingUser.fcm_token,
           notification: {
-            channelId: 'sabzee_orders_channel',
-            sound: 'default',
+            title: 'Wallet Recharged! 💰',
+            body: `₹${numericAmount.toFixed(0)} has been successfully credited to your Sabzee Wallet.`,
           },
-        },
-      });
-      console.log(`[Wallet] Push notification sent to ${targetId}`);
-    } catch (fcmErr) {
-      if (isInvalidFcmTokenError(fcmErr)) {
-        await cleanInvalidFcmTokens([existingUser.fcm_token]);
+          data: {
+            screen: 'wallet',
+            orderId: String(orderId || ''),
+          },
+          android: {
+            priority: 'high',
+            notification: {
+              channelId: 'sabzee_orders_channel',
+              sound: 'default',
+            },
+          },
+        });
+        console.log(`[Wallet] Push notification sent to ${targetId}`);
+      } catch (fcmErr) {
+        if (isInvalidFcmTokenError(fcmErr)) {
+          await cleanInvalidFcmTokens([existingUser.fcm_token]);
+        }
+        console.warn('[Wallet] FCM notification warning:', fcmErr.message);
       }
-      console.warn('[Wallet] FCM notification warning:', fcmErr.message);
     }
-  }
 
-  return {
-    alreadyProcessed: false,
-    newBalance: nextBalance,
-    amountCredited: numericAmount,
-    userId: targetId,
-    transaction: txRow,
-  };
+    return {
+      alreadyProcessed: false,
+      newBalance: nextBalance,
+      amountCredited: numericAmount,
+      userId: targetId,
+      transaction: txRow,
+    };
+  });
 }
 
 /**
@@ -3246,15 +3599,25 @@ async function creditUserWallet({ userId, amount, orderId, description, customer
  */
 app.post('/api/wallet/create-order', async (req, res) => {
   try {
+    let caller;
+    try {
+      caller = await resolveOptionalCallerAuth(req);
+    } catch (authErr) {
+      return res.status(authErr.statusCode || 401).json({ error: authErr.message });
+    }
     const { userId, amount, customerPhone, customerName, customerEmail } = req.body;
 
-    if (!amount || Number(amount) < 100) {
+    const parsedAmount = Number(amount);
+    if (!Number.isFinite(parsedAmount) || parsedAmount < 100) {
       return res.status(400).json({ error: 'Minimum wallet recharge amount is ₹100.' });
     }
 
     const phone = customerPhone || userId;
     if (!phone) {
       return res.status(400).json({ error: 'Customer phone or userId is required.' });
+    }
+    if (caller.authenticated && !caller.isAdmin && !isCallerOwnerOfIdentifier(caller, phone)) {
+      return res.status(403).json({ error: 'You cannot initiate wallet recharge for another user.' });
     }
 
     if (!CASHFREE_APP_ID || !CASHFREE_SECRET_KEY) {
@@ -3270,7 +3633,14 @@ app.post('/api/wallet/create-order', async (req, res) => {
     const orderMeta = {
       return_url: `https://sabzeewala.com/payment-status?order_id=${orderId}`,
     };
-    const webhookBase = process.env.WEBHOOK_BASE_URL || (req.protocol === 'https' ? `${req.protocol}://${req.get('host')}` : null);
+    const host = req.get('host') || '';
+    const isLocalHost = /^localhost(?::|$)|^127\.0\.0\.1(?::|$)/i.test(host);
+    const detectedScheme = isLocalHost ? req.protocol : 'https';
+    const webhookBase = (
+      process.env.WEBHOOK_BASE_URL ||
+      process.env.BACKEND_PUBLIC_URL ||
+      `${detectedScheme}://${host}`
+    ).replace(/\/+$/, '');
     if (webhookBase && webhookBase.startsWith('https://')) {
       orderMeta.notify_url = `${webhookBase}/api/cashfree/webhook`;
     }
@@ -3329,10 +3699,19 @@ app.post('/api/wallet/create-order', async (req, res) => {
  */
 app.post('/api/wallet/verify-order', async (req, res) => {
   try {
+    let caller;
+    try {
+      caller = await resolveOptionalCallerAuth(req);
+    } catch (authErr) {
+      return res.status(authErr.statusCode || 401).json({ error: authErr.message });
+    }
     const { orderId, userId } = req.body;
 
     if (!orderId) {
       return res.status(400).json({ error: 'orderId is required' });
+    }
+    if (caller.authenticated && !caller.isAdmin && userId && !isCallerOwnerOfIdentifier(caller, userId)) {
+      return res.status(403).json({ error: 'Wallet user mismatch.' });
     }
 
     if (!CASHFREE_APP_ID || !CASHFREE_SECRET_KEY) {
@@ -3361,7 +3740,7 @@ app.post('/api/wallet/verify-order', async (req, res) => {
     const orderAmount = Number(data.order_amount || 0);
     const customerPhone = data.customer_details?.customer_phone;
     const customerName = data.customer_details?.customer_name;
-    const targetUser = userId || data.order_tags?.user_id || customerPhone;
+    const targetUser = data.order_tags?.user_id || userId || customerPhone;
 
     if (!targetUser) {
       return res.status(400).json({ error: 'Unable to identify user for this order.' });
@@ -3400,7 +3779,16 @@ app.post('/api/wallet/verify-order', async (req, res) => {
  */
 app.get('/api/wallet/balance/:userId', async (req, res) => {
   try {
+    let caller;
+    try {
+      caller = await resolveOptionalCallerAuth(req);
+    } catch (authErr) {
+      return res.status(authErr.statusCode || 401).json({ error: authErr.message });
+    }
     const { userId } = req.params;
+    if (caller.authenticated && !caller.isAdmin && !isCallerOwnerOfIdentifier(caller, userId)) {
+      return res.status(403).json({ error: 'You are not authorized to inspect this wallet.' });
+    }
     const { candidates } = buildWalletUserCandidates(userId);
     const user = await findWalletUser(userId);
 
@@ -3441,18 +3829,60 @@ app.get('/api/cashfree/order-status/:orderId', async (req, res) => {
       return res.status(400).json({ error: 'Order ID is required' });
     }
 
-    const response = await axios.get(`${CASHFREE_BASE_URL}/orders/${orderId}`, {
-      headers: {
-        'x-client-id': CASHFREE_APP_ID,
-        'x-client-secret': CASHFREE_SECRET_KEY,
-        'x-api-version': CASHFREE_API_VERSION,
-      },
+    const cfHeaders = {
+      'x-client-id': CASHFREE_APP_ID,
+      'x-client-secret': CASHFREE_SECRET_KEY,
+      'x-api-version': CASHFREE_API_VERSION,
+    };
+    const encodedOrderId = encodeURIComponent(orderId);
+    const [orderRes, paymentsRes] = await Promise.all([
+      axios.get(`${CASHFREE_BASE_URL}/orders/${encodedOrderId}`, { headers: cfHeaders }),
+      axios
+        .get(`${CASHFREE_BASE_URL}/orders/${encodedOrderId}/payments`, { headers: cfHeaders })
+        .catch(() => ({ data: [] })),
+    ]);
+
+    const data = orderRes.data || {};
+    const rawPayments = Array.isArray(paymentsRes.data) ? paymentsRes.data : [];
+    const sortedPayments = [...rawPayments].sort((a, b) => {
+      const ta = new Date(a?.payment_time || a?.payment_completion_time || 0).getTime() || 0;
+      const tb = new Date(b?.payment_time || b?.payment_completion_time || 0).getTime() || 0;
+      if (tb !== ta) return tb - ta;
+      return String(b?.cf_payment_id || '').localeCompare(String(a?.cf_payment_id || ''));
     });
 
-    const data = response.data || {};
-    const isPaid = data.order_status === 'PAID';
+    const successfulPayment = sortedPayments.find(
+      (p) => String(p?.payment_status || '').toUpperCase() === 'SUCCESS'
+    );
+    const latestPayment = sortedPayments[0] || null;
+    const latestPaymentStatus = latestPayment
+      ? String(latestPayment.payment_status || '').toUpperCase()
+      : null;
+    const failureReason =
+      latestPayment?.payment_message ||
+      latestPayment?.error_details?.error_description ||
+      latestPayment?.error_details?.error_reason ||
+      null;
 
-    // If paid, update Supabase order or wallet
+    const gwOrderStatus = String(data.order_status || 'ACTIVE').toUpperCase();
+    let existingOrder = null;
+    if (!(orderId.startsWith('WLT_') || orderId.startsWith('WALLET_'))) {
+      try {
+        const { data: orderRow } = await supabase
+          .from('orders')
+          .select('*')
+          .eq('id', orderId)
+          .maybeSingle();
+        existingOrder = orderRow || null;
+      } catch (_) {}
+    }
+
+    const dbPayStatus = String(existingOrder?.payment_status || '').toLowerCase();
+    const isDbPaid = ['paid', 'refunded', 'partially_refunded'].includes(dbPayStatus);
+    const isPaid = gwOrderStatus === 'PAID' || Boolean(successfulPayment) || isDbPaid;
+    const effectiveOrderStatus = isPaid ? 'PAID' : gwOrderStatus;
+
+    // If paid, update Supabase order or wallet atomically
     if (isPaid) {
       if (orderId.startsWith('WLT_') || orderId.startsWith('WALLET_')) {
         const targetUser = data.order_tags?.user_id || data.customer_details?.customer_phone;
@@ -3460,7 +3890,7 @@ app.get('/api/cashfree/order-status/:orderId', async (req, res) => {
           try {
             await creditUserWallet({
               userId: targetUser,
-              amount: Number(data.order_amount || 0),
+              amount: Number(data.order_amount || successfulPayment?.payment_amount || 0),
               orderId,
               description: `Added cash to wallet via Cashfree (Order #${orderId.slice(-8)})`,
             });
@@ -3470,16 +3900,7 @@ app.get('/api/cashfree/order-status/:orderId', async (req, res) => {
         }
       } else {
         try {
-          const { data: existingOrder } = await supabase
-            .from('orders')
-            .select('*')
-            .eq('id', orderId)
-            .maybeSingle();
-
-          await supabase
-            .from('orders')
-            .update({ payment_status: 'paid' })
-            .eq('id', orderId);
+          await transitionPendingOnlineOrderToPaidAndDeductStock(existingOrder, orderId);
 
           if (existingOrder && isOrderCancelledStatus(existingOrder)) {
             await processCancellationRefundForOrder({
@@ -3496,9 +3917,15 @@ app.get('/api/cashfree/order-status/:orderId', async (req, res) => {
 
     return res.json({
       success: true,
-      orderStatus: data.order_status,
+      orderStatus: effectiveOrderStatus,
       isPaid,
-      data,
+      paymentStatus: isPaid ? 'SUCCESS' : latestPaymentStatus,
+      failureReason: isPaid ? null : failureReason,
+      paymentsCount: sortedPayments.length,
+      data: {
+        ...data,
+        order_status: effectiveOrderStatus,
+      },
     });
   } catch (error) {
     const errData = error.response?.data || {};
@@ -3575,27 +4002,30 @@ app.post('/api/cashfree/webhook', async (req, res) => {
               .maybeSingle();
         const { data: existingRef } = await query;
         if (existingRef) {
+          const isAlreadyCompleted = String(existingRef.status).toLowerCase() === 'completed';
+          const effectiveDbStatus = isAlreadyCompleted && mapped.dbStatus !== 'completed' ? 'completed' : mapped.dbStatus;
           const finalRef = refObj.refund_arn || refObj.cf_refund_id || existingRef.transaction_reference;
           const nextAudit = appendRefundAuditEntry(existingRef.audit_trail, {
             actor: 'cashfree_webhook',
             fromStatus: normalizeRefundTrackingStatus(existingRef),
-            toStatus: mapped.trackingStatus,
+            toStatus: isAlreadyCompleted ? 'REFUND_SUCCESS' : mapped.trackingStatus,
             gatewayStatus: gwStatus,
             note: refObj.status_description || `Cashfree refund webhook: ${gwStatus}`,
           });
           await safeUpdateRefund(existingRef.id, {
-            status: mapped.dbStatus,
+            status: effectiveDbStatus,
             transaction_reference: finalRef,
             gateway_refund_id: refObj.cf_refund_id ? String(refObj.cf_refund_id) : existingRef.gateway_refund_id,
             refund_arn: refObj.refund_arn ? String(refObj.refund_arn) : existingRef.refund_arn,
-            gateway_status: gwStatus,
-            completed_at: mapped.dbStatus === 'completed' ? new Date().toISOString() : existingRef.completed_at,
+            gateway_status: isAlreadyCompleted ? 'SUCCESS' : gwStatus,
+            completed_at: effectiveDbStatus === 'completed' ? existingRef.completed_at || new Date().toISOString() : existingRef.completed_at,
             audit_trail: nextAudit,
             updated_at: new Date().toISOString(),
           });
-          if (mapped.dbStatus === 'completed' && existingRef.order_id) {
+          if (effectiveDbStatus === 'completed' && existingRef.order_id) {
+            const nextPayStatus = await resolveRefundedOrderPaymentStatus(existingRef.order_id);
             await safeUpdateOrderRecord(existingRef.order_id, {
-              payment_status: 'refunded',
+              payment_status: nextPayStatus,
               updated_at: new Date().toISOString(),
             });
           }
@@ -3643,23 +4073,59 @@ app.post('/api/cashfree/webhook', async (req, res) => {
             .eq('id', orderId)
             .maybeSingle();
 
-          await supabase
-            .from('orders')
-            .update({ payment_status: 'paid' })
-            .eq('id', orderId);
-          console.log(`[Cashfree Webhook] Order #${orderId} marked as paid in Supabase.`);
+          const webhookPaidAmt = Number(event.data?.order?.order_amount || event.data?.payment?.payment_amount || 0);
+          const expectedTotal = Number(existingOrder?.total || 0);
+          if (existingOrder && expectedTotal > 0 && webhookPaidAmt > 0 && webhookPaidAmt + 0.5 < expectedTotal) {
+            console.warn(
+              `[Cashfree Webhook] Amount mismatch on #${orderId}: paid ₹${webhookPaidAmt} < order total ₹${expectedTotal}. Skipping paid mark.`
+            );
+          } else {
+            await transitionPendingOnlineOrderToPaidAndDeductStock(existingOrder, orderId);
+            console.log(`[Cashfree Webhook] Order #${orderId} marked as paid in Supabase.`);
 
-          if (existingOrder && isOrderCancelledStatus(existingOrder)) {
-            try {
-              await processCancellationRefundForOrder({
-                order: { ...existingOrder, payment_status: 'paid' },
-                reason: existingOrder.cancellation_reason || 'Payment succeeded after cancellation request',
-                actor: 'cashfree_webhook_reconcile',
-              });
-            } catch (recErr) {
-              console.error('[Cashfree Webhook Cancelled Order Refund Error]:', recErr.message);
+            if (existingOrder && isOrderCancelledStatus(existingOrder)) {
+              try {
+                await processCancellationRefundForOrder({
+                  order: { ...existingOrder, payment_status: 'paid' },
+                  reason: existingOrder.cancellation_reason || 'Payment succeeded after cancellation request',
+                  actor: 'cashfree_webhook_reconcile',
+                });
+              } catch (recErr) {
+                console.error('[Cashfree Webhook Cancelled Order Refund Error]:', recErr.message);
+              }
             }
           }
+        }
+      }
+    }
+
+    // Handle payment failure / user drop webhook events cleanly without touching paid orders
+    const eventTypeUpper = String(event.type || '').toUpperCase();
+    const webhookPayStatus = String(event.data?.payment?.payment_status || '').toUpperCase();
+    const isFailedOrDropped =
+      eventTypeUpper === 'PAYMENT_FAILED_WEBHOOK' ||
+      eventTypeUpper === 'PAYMENT_USER_DROPPED_WEBHOOK' ||
+      eventTypeUpper === 'PAYMENT_CANCELLED_WEBHOOK' ||
+      webhookPayStatus === 'FAILED' ||
+      webhookPayStatus === 'USER_DROPPED' ||
+      webhookPayStatus === 'CANCELLED';
+
+    if (!isSuccess && isFailedOrDropped) {
+      const orderId = event.data?.order?.order_id;
+      if (orderId && !(orderId.startsWith('WLT_') || orderId.startsWith('WALLET_'))) {
+        try {
+          const { data: existingOrder } = await supabase
+            .from('orders')
+            .select('id, payment_status')
+            .eq('id', orderId)
+            .maybeSingle();
+          const curPay = String(existingOrder?.payment_status || '').toLowerCase();
+          if (existingOrder && curPay === 'pending') {
+            await safeUpdateOrderRecord(orderId, { payment_status: 'failed' });
+            console.log(`[Cashfree Webhook] Order #${orderId} payment_status marked failed (${webhookPayStatus || eventTypeUpper}).`);
+          }
+        } catch (fErr) {
+          console.warn('[Cashfree Webhook Failed Sync Warning]:', fErr.message);
         }
       }
     }

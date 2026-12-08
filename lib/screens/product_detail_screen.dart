@@ -1010,6 +1010,8 @@ class _ProductDetailScreenState extends State<ProductDetailScreen> {
                             icon: const Icon(Icons.shopping_bag_outlined, size: 19),
                             label: Text(
                               'Add to Cart • ₹${activePrice.toStringAsFixed(0)}',
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
                               style: const TextStyle(
                                 fontSize: 15,
                                 fontWeight: FontWeight.w800,
@@ -1142,6 +1144,8 @@ class _ProductDetailScreenState extends State<ProductDetailScreen> {
                           icon: const Icon(Icons.shopping_cart_checkout_rounded, size: 19),
                           label: Text(
                             'Go to Cart • ₹${(activePrice * cartQty).toStringAsFixed(0)}',
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
                             style: const TextStyle(
                               fontSize: 15,
                               fontWeight: FontWeight.w800,

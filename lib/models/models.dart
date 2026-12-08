@@ -494,12 +494,10 @@ class CouponOffer {
     // Check if expired dynamically
     String finalStatus = status;
     if (expiryStr != null && expiryStr.isNotEmpty) {
-      try {
-        final expiry = DateTime.parse(expiryStr);
-        if (expiry.isBefore(DateTime.now())) {
-          finalStatus = 'expired';
-        }
-      } catch (_) {}
+      final expiry = DateTime.tryParse(expiryStr);
+      if (expiry != null && expiry.isBefore(DateTime.now())) {
+        finalStatus = 'expired';
+      }
     }
     
     return CouponOffer(

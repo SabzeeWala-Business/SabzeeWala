@@ -1,5 +1,5 @@
 import React, { useEffect, useState, useMemo, useCallback } from 'react';
-import { supabase, getAdminAuthHeaders } from '../supabase';
+import { supabase, getAdminAuthHeaders, getAdminAccessToken, clearOtpSession } from '../supabase';
 import { NOTIFICATION_API_URL } from '../config';
 import { PageHead, Stat, Empty, Modal } from '../components/ui';
 import ImageUploader from '../components/ImageUploader';
@@ -78,7 +78,7 @@ function statusBadgeClass(status) {
   return 'badge-info';
 }
 
-export default function NotificationsPage() {
+export default function NotificationsPage({ onReauth }) {
   const [activeTab, setActiveTab] = useState('composer'); // composer | orders | logs
 
   // Backend & Firebase status
@@ -246,6 +246,12 @@ export default function NotificationsPage() {
   }, [backendUrl]);
 
   useEffect(() => {
+    (async () => {
+      const token = await getAdminAccessToken();
+      if (!token) {
+        setAuthWarning('Your current admin session does not have a valid JWT token. Please sign out and sign back in with OTP.');
+      }
+    })();
     checkStatus();
     fetchCustomers('');
     loadLogs();
@@ -582,8 +588,28 @@ export default function NotificationsPage() {
       />
 
       {authWarning && (
-        <div className="sz-alert warn" style={{ marginBottom: 16 }}>
-          <strong>Authorization Required:</strong> {authWarning}
+        <div
+          className="sz-alert warn"
+          style={{ marginBottom: 16, display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 12, flexWrap: 'wrap' }}
+        >
+          <div>
+            <strong>Authorization Required:</strong> {authWarning}
+          </div>
+          <button
+            type="button"
+            className="btn btn-primary btn-sm"
+            onClick={() => {
+              if (typeof onReauth === 'function') {
+                onReauth();
+              } else {
+                clearOtpSession();
+                supabase.auth.signOut().catch(() => {});
+                window.location.reload();
+              }
+            }}
+          >
+            Sign Out & Re-Login
+          </button>
         </div>
       )}
 

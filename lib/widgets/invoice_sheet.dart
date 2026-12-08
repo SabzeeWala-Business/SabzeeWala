@@ -80,14 +80,25 @@ class _InvoiceBottomSheetContentState extends State<_InvoiceBottomSheetContent> 
   bool _isPaid() {
     final method = widget.order.paymentMethod.toUpperCase();
     final status = widget.order.paymentStatus.toLowerCase();
-    return method == 'ONLINE' || status == 'paid';
+    return status == 'paid' ||
+        status == 'refunded' ||
+        status == 'partially_refunded' ||
+        (method != 'COD' && status != 'failed');
   }
 
   Future<void> _downloadInvoice() async {
     setState(() => _isDownloading = true);
 
     final bool isPaid = _isPaid();
-    final String paymentTag = isPaid ? 'PAID (Online - Cashfree / Card / UPI)' : 'CASH ON DELIVERY (Pay on delivery)';
+    final String payStatusLower = widget.order.paymentStatus.toLowerCase();
+    final String methodUpper = widget.order.paymentMethod.toUpperCase();
+    final String paymentTag = isPaid
+        ? (payStatusLower == 'refunded'
+            ? 'REFUNDED ($methodUpper)'
+            : payStatusLower == 'partially_refunded'
+                ? 'PARTIALLY REFUNDED ($methodUpper)'
+                : 'PAID ($methodUpper)')
+        : 'CASH ON DELIVERY (Pay on delivery)';
     final String custName = _getCustomerName();
     final String custPhone = _getCustomerPhone();
     final String address = _getDeliveryAddress();
@@ -134,7 +145,12 @@ class _InvoiceBottomSheetContentState extends State<_InvoiceBottomSheetContent> 
     }
     buffer.writeln('==============================================');
     buffer.writeln('${'TOTAL AMOUNT:'.padRight(36)} ₹${widget.order.totalAmount.toStringAsFixed(0)}');
-    buffer.writeln('${'PAYMENT STATUS:'.padRight(36)} ${isPaid ? "PAID" : "COD"}');
+    final String invoicePayStatus = payStatusLower == 'refunded'
+        ? 'REFUNDED'
+        : payStatusLower == 'partially_refunded'
+            ? 'PARTIALLY REFUNDED'
+            : (isPaid ? 'PAID' : 'COD');
+    buffer.writeln('${'PAYMENT STATUS:'.padRight(36)} $invoicePayStatus');
     buffer.writeln('==============================================');
     buffer.writeln('Thank you for choosing SabzeeWala!');
     buffer.writeln('For support, contact support@sabzeewala.com');

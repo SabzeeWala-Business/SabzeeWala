@@ -74,9 +74,9 @@ class _OrdersScreenState extends State<OrdersScreen> with SingleTickerProviderSt
         controller: _tabController,
         children: [
           _buildOrdersList(orders),
-          _buildOrdersList(orders.where((o) => ['placed', 'accepted', 'packed', 'ready', 'shipped'].contains(o.status)).toList()),
-          _buildOrdersList(orders.where((o) => o.status == 'delivered').toList()),
-          _buildOrdersList(orders.where((o) => o.status == 'cancelled').toList()),
+          _buildOrdersList(orders.where((o) => ['placed', 'accepted', 'packing', 'packed', 'ready', 'shipped', 'out_for_delivery'].contains(o.status.toLowerCase())).toList()),
+          _buildOrdersList(orders.where((o) => o.status.toLowerCase() == 'delivered').toList()),
+          _buildOrdersList(orders.where((o) => ['cancelled', 'canceled', 'rejected', 'returned'].contains(o.status.toLowerCase())).toList()),
         ],
       ),
     );
@@ -105,10 +105,11 @@ class _OrdersScreenState extends State<OrdersScreen> with SingleTickerProviderSt
               final int itemCount = order.items.fold(0, (sum, item) => sum + item.quantity);
 
               // Status color helper
+              final String sLower = order.status.toLowerCase();
               Color statusColor = Colors.orange;
-              if (order.status == 'delivered') {
+              if (sLower == 'delivered') {
                 statusColor = Colors.green;
-              } else if (order.status == 'cancelled' || order.status == 'rejected') {
+              } else if (sLower == 'cancelled' || sLower == 'canceled' || sLower == 'rejected' || sLower == 'returned') {
                 statusColor = Colors.red;
               }
 
@@ -168,56 +169,63 @@ class _OrdersScreenState extends State<OrdersScreen> with SingleTickerProviderSt
                       mainAxisAlignment: MainAxisAlignment.spaceBetween,
                       crossAxisAlignment: CrossAxisAlignment.end,
                       children: [
-                        Column(
-                          crossAxisAlignment: CrossAxisAlignment.start,
-                          children: [
-                            Text(
-                              order.deliveryTime,
-                              style: const TextStyle(
-                                fontSize: 13,
-                                fontWeight: FontWeight.bold,
-                                color: AppColors.textDark,
-                              ),
-                            ),
-                            const SizedBox(height: 4),
-                            Text(
-                              '$itemCount items • ₹${order.totalAmount.toStringAsFixed(0)}',
-                              style: const TextStyle(
-                                fontSize: 12,
-                                color: AppColors.textLight,
-                                fontWeight: FontWeight.w500,
-                              ),
-                            ),
-                            if (order.isWithinCancellationWindow()) ...[
-                              const SizedBox(height: 4),
+                        Expanded(
+                          child: Column(
+                            crossAxisAlignment: CrossAxisAlignment.start,
+                            children: [
                               Text(
-                                'Cancel window: ${_formatRemainingMmSs(Order.remainingCancellationWindow(order.date))}',
-                                style: TextStyle(
-                                  fontSize: 11,
-                                  fontWeight: FontWeight.w700,
-                                  color: Colors.amber.shade900,
+                                order.deliveryTime,
+                                maxLines: 2,
+                                overflow: TextOverflow.ellipsis,
+                                style: const TextStyle(
+                                  fontSize: 13,
+                                  fontWeight: FontWeight.bold,
+                                  color: AppColors.textDark,
                                 ),
                               ),
-                            ] else if (order.status.toLowerCase() == 'cancelled' &&
-                                (order.refundStatus.isNotEmpty ||
-                                    order.paymentStatus.toLowerCase() == 'refunded')) ...[
                               const SizedBox(height: 4),
                               Text(
-                                'Refund: ${order.refundStatus.isNotEmpty ? order.refundStatus : 'REFUND_SUCCESS'}',
-                                style: TextStyle(
-                                  fontSize: 11,
-                                  fontWeight: FontWeight.w700,
-                                  color: (order.refundStatus == 'REFUND_SUCCESS' ||
-                                          order.paymentStatus.toLowerCase() == 'refunded')
-                                      ? Colors.green.shade700
-                                      : order.refundStatus == 'REFUND_FAILED'
-                                          ? Colors.red.shade700
-                                          : Colors.blue.shade700,
+                                '$itemCount items • ₹${order.totalAmount.toStringAsFixed(0)}',
+                                style: const TextStyle(
+                                  fontSize: 12,
+                                  color: AppColors.textLight,
+                                  fontWeight: FontWeight.w500,
                                 ),
                               ),
+                              if (order.isWithinCancellationWindow()) ...[
+                                const SizedBox(height: 4),
+                                Text(
+                                  'Cancel window: ${_formatRemainingMmSs(Order.remainingCancellationWindow(order.date))}',
+                                  style: TextStyle(
+                                    fontSize: 11,
+                                    fontWeight: FontWeight.w700,
+                                    color: Colors.amber.shade900,
+                                  ),
+                                ),
+                              ] else if (order.status.toLowerCase() == 'cancelled' &&
+                                  (order.refundStatus.isNotEmpty ||
+                                      order.paymentStatus.toLowerCase() == 'refunded')) ...[
+                                const SizedBox(height: 4),
+                                Text(
+                                  'Refund: ${order.refundStatus.isNotEmpty ? order.refundStatus : 'REFUND_SUCCESS'}',
+                                  maxLines: 1,
+                                  overflow: TextOverflow.ellipsis,
+                                  style: TextStyle(
+                                    fontSize: 11,
+                                    fontWeight: FontWeight.w700,
+                                    color: (order.refundStatus == 'REFUND_SUCCESS' ||
+                                            order.paymentStatus.toLowerCase() == 'refunded')
+                                        ? Colors.green.shade700
+                                        : order.refundStatus == 'REFUND_FAILED'
+                                            ? Colors.red.shade700
+                                            : Colors.blue.shade700,
+                                  ),
+                                ),
+                              ],
                             ],
-                          ],
+                          ),
                         ),
+                        const SizedBox(width: 8),
                         Row(
                           children: [
                             TextButton.icon(

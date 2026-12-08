@@ -163,6 +163,7 @@ class DeliverySlotHelper {
     if (period == 'AM' && hour == 12) hour = 0;
 
     final DateTime slotStart = DateTime(year, month, day, hour, minute);
-    return !localNow.isAfter(slotStart);
+    final DateTime minAllowedStart = localNow.add(const Duration(minutes: 60));
+    return !minAllowedStart.isAfter(slotStart);
   }
 }

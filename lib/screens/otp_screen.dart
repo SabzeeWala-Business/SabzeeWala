@@ -2,6 +2,7 @@ import 'dart:async';
 import 'dart:convert';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
+import 'package:http/http.dart' as http;
 import 'package:provider/provider.dart';
 import 'package:sendotp_flutter_sdk/sendotp_flutter_sdk.dart';
 import 'package:shared_preferences/shared_preferences.dart';
@@ -22,10 +23,11 @@ class OtpScreen extends StatefulWidget {
 class _OtpScreenState extends State<OtpScreen> {
   String _otp = "";
   int _secondsRemaining = 53; // Match 53s from mockup
-  late Timer _timer;
+  Timer? _timer;
   String _phone = "";
   String _name = "User Name";
-  String _verificationId = "mock_verification_id";
+  String _verificationId = "";
+  bool _hasValidSessionArgs = false;
   bool _isInit = false;
   bool _isVerifying = false;
 
@@ -52,6 +54,7 @@ class _OtpScreenState extends State<OtpScreen> {
         _submitOtp();
       }
     });
+    _pinFocusNode.addListener(_onPinFocusChanged);
     // Start native SMS User Consent autofill listener & request initial keyboard focus
     AuthAssistService.startSmsOtpListener(_applyAutofilledOtp);
     WidgetsBinding.instance.addPostFrameCallback((_) {
@@ -91,20 +94,34 @@ class _OtpScreenState extends State<OtpScreen> {
     if (!_isInit) {
       final args =
           ModalRoute.of(context)!.settings.arguments as Map<String, dynamic>?;
-      _phone = args?['phone'] ?? "9876543210";
-      _name = args?['name'] ?? "User Name";
-      _verificationId = args?['verificationId'] ?? "mock_verification_id";
+      final argPhone = args?['phone']?.toString().trim() ?? '';
+      final argVerificationId = args?['verificationId']?.toString().trim() ?? '';
+      _hasValidSessionArgs = argPhone.length == 10 && argVerificationId.isNotEmpty;
+      _phone = argPhone.isNotEmpty ? argPhone : "9876543210";
+      _name = args?['name']?.toString() ?? "User Name";
+      _verificationId = argVerificationId.isNotEmpty ? argVerificationId : "mock_verification_id";
       _isInit = true;
     }
   }
 
+  void _onPinFocusChanged() {
+    if (mounted) {
+      setState(() {});
+    }
+  }
+
   void _startTimer() {
+    _timer?.cancel();
     _timer = Timer.periodic(const Duration(seconds: 1), (timer) {
+      if (!mounted) {
+        timer.cancel();
+        return;
+      }
       setState(() {
         if (_secondsRemaining > 0) {
           _secondsRemaining--;
         } else {
-          _timer.cancel();
+          timer.cancel();
         }
       });
     });
@@ -113,7 +130,8 @@ class _OtpScreenState extends State<OtpScreen> {
   @override
   void dispose() {
     AuthAssistService.stopSmsOtpListener();
-    _timer.cancel();
+    _timer?.cancel();
+    _pinFocusNode.removeListener(_onPinFocusChanged);
     _pinController.dispose();
     _pinFocusNode.dispose();
     super.dispose();
@@ -126,6 +144,32 @@ class _OtpScreenState extends State<OtpScreen> {
     return phone;
   }
 
+  Future<void> _exchangeBackendCustomerJwt(String accessToken) async {
+    try {
+      final base = AppEnv.backendApiUrl.replaceAll(RegExp(r'/+$'), '');
+      if (base.isEmpty) return;
+      final res = await http
+          .post(
+            Uri.parse('$base/api/auth/verify-widget-token'),
+            headers: {'Content-Type': 'application/json', 'Accept': 'application/json'},
+            body: jsonEncode({'accessToken': accessToken}),
+          )
+          .timeout(const Duration(seconds: 6));
+      if (res.statusCode == 200) {
+        final body = jsonDecode(res.body);
+        final jwtToken = body is Map ? body['token']?.toString().trim() ?? '' : '';
+        if (jwtToken.isNotEmpty) {
+          final prefs = await SharedPreferences.getInstance();
+          await prefs.setString('sabzee_auth_token', jwtToken);
+        }
+      }
+    } catch (_) {
+      // Non-blocking: customer login proceeds seamlessly even if backend cold-starts
+    }
+  }
+
+  bool get _isDemoPhone => _phone == '9876543210' || _phone == '9876543211';
+
   void _submitOtp() async {
     setState(() {
       _isVerifying = true;
@@ -133,14 +177,10 @@ class _OtpScreenState extends State<OtpScreen> {
 
     bool isVerified = false;
 
-    // Demo accounts / mock verification fallback
-    if (_verificationId == 'mock_verification_id' ||
-        _otp == '1234' ||
-        _otp == '0000' ||
-        _phone == '9876543210' ||
-        _phone == '9876543211') {
+    // Explicit demo accounts only (never bypass real customer phone numbers with 1234/0000)
+    if (_isDemoPhone && (_otp == '1234' || _otp == '0000')) {
       isVerified = true;
-    } else {
+    } else if (_hasValidSessionArgs && _verificationId.isNotEmpty && _verificationId != 'mock_verification_id') {
       try {
         final data = {
           'reqId': _verificationId,
@@ -156,6 +196,17 @@ class _OtpScreenState extends State<OtpScreen> {
               message == 'otp verified successfully' ||
               message == 'verified successfully') {
             isVerified = true;
+            final String widgetAccessToken =
+                (response['access-token'] ??
+                        response['access_token'] ??
+                        response['token'] ??
+                        response['message'])
+                    ?.toString()
+                    .trim() ??
+                '';
+            if (widgetAccessToken.isNotEmpty) {
+              unawaited(_exchangeBackendCustomerJwt(widgetAccessToken));
+            }
           }
         }
       } catch (e) {
@@ -263,7 +314,7 @@ class _OtpScreenState extends State<OtpScreen> {
           if (mounted) {
             Navigator.pushNamedAndRemoveUntil(
               context,
-              '/home',
+              '/complete_profile',
               (route) => false,
             );
           }
@@ -286,26 +337,40 @@ class _OtpScreenState extends State<OtpScreen> {
 
   @override
   Widget build(BuildContext context) {
-    return Scaffold(
-      backgroundColor: Colors.white,
-      body: SafeArea(
-        top: false, // Let graphic extend to top status bar
-        child: Column(
-          crossAxisAlignment: CrossAxisAlignment.stretch,
-          children: [
-            // 1. Curved Green Header (using assets/images/login_veggies_header.png)
-            Stack(
-              clipBehavior: Clip.none,
-              children: [
-                SizedBox(
-                  height: (MediaQuery.of(context).size.height * 0.27).clamp(150.0, 240.0),
-                  width: double.infinity,
-                  child: Image.asset(
-                    'assets/images/login_veggies_header.png',
-                    fit: BoxFit.cover,
-                    alignment: Alignment.bottomCenter,
+    final double screenHeight = MediaQuery.sizeOf(context).height;
+    final double keyboardBottom = MediaQuery.viewInsetsOf(context).bottom;
+    final bool isKeyboardOpen = keyboardBottom > 0;
+    final double headerHeight = (screenHeight * 0.21).clamp(124.0, 190.0);
+
+    return PopScope(
+      canPop: !isKeyboardOpen,
+      onPopInvokedWithResult: (didPop, result) {
+        if (!didPop && isKeyboardOpen) {
+          FocusManager.instance.primaryFocus?.unfocus();
+          SystemChannels.textInput.invokeMethod('TextInput.hide');
+        }
+      },
+      child: Scaffold(
+        backgroundColor: Colors.white,
+        resizeToAvoidBottomInset: false,
+        body: SafeArea(
+          top: false, // Let graphic extend to top status bar
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              // 1. Curved Green Header (using assets/images/login_veggies_header.png)
+              Stack(
+                clipBehavior: Clip.none,
+                children: [
+                  SizedBox(
+                    height: headerHeight,
+                    width: double.infinity,
+                    child: Image.asset(
+                      'assets/images/login_veggies_header.png',
+                      fit: BoxFit.cover,
+                      alignment: Alignment.bottomCenter,
+                    ),
                   ),
-                ),
                 Positioned(
                   bottom: -28,
                   left: 0,
@@ -355,13 +420,14 @@ class _OtpScreenState extends State<OtpScreen> {
                 ),
               ],
             ),
-            const SizedBox(height: 48),
+            const SizedBox(height: 36),
 
             // 2. Information & Inputs Card
             Expanded(
               child: SingleChildScrollView(
                 physics: const ClampingScrollPhysics(),
-                padding: const EdgeInsets.fromLTRB(24.0, 0, 24.0, 24.0),
+                keyboardDismissBehavior: ScrollViewKeyboardDismissBehavior.onDrag,
+                padding: EdgeInsets.fromLTRB(24.0, 0, 24.0, 24.0 + keyboardBottom),
                 child: Column(
                   crossAxisAlignment: CrossAxisAlignment.center,
                   children: [
@@ -421,7 +487,7 @@ class _OtpScreenState extends State<OtpScreen> {
                         ],
                       ),
                     ),
-                    const SizedBox(height: 24),
+                    const SizedBox(height: 18),
 
                     // OTP Fields (4 boxes with real interactive overlay TextField for reliable keyboard reopening & OS autofill)
                     AutofillGroup(
@@ -492,6 +558,7 @@ class _OtpScreenState extends State<OtpScreen> {
                                   showCursor: false,
                                   enableInteractiveSelection: false,
                                   maxLength: 4,
+                                  scrollPadding: const EdgeInsets.only(bottom: 72),
                                   inputFormatters: [
                                     FilteringTextInputFormatter.digitsOnly,
                                     LengthLimitingTextInputFormatter(4),
@@ -514,7 +581,7 @@ class _OtpScreenState extends State<OtpScreen> {
                         ),
                       ),
                     ),
-                    const SizedBox(height: 20),
+                    const SizedBox(height: 16),
 
                     // Registered Mobile Info Banner Card
                     Container(
@@ -552,7 +619,7 @@ class _OtpScreenState extends State<OtpScreen> {
                         ],
                       ),
                     ),
-                    const SizedBox(height: 20),
+                    const SizedBox(height: 16),
 
                     // Timer / Resend Links Layout
                     _isVerifying
@@ -588,7 +655,18 @@ class _OtpScreenState extends State<OtpScreen> {
                                         };
                                         final retryRes = await OTPWidget.retryOTP(retryData);
                                         print("MSG91 resend retryOTP response: $retryRes");
-                                        resendSuccess = true;
+                                        if (retryRes != null) {
+                                          final rType = retryRes['type']?.toString().toLowerCase() ?? '';
+                                          final rStatus = retryRes['status']?.toString().toLowerCase() ?? '';
+                                          final rMsg = retryRes['message']?.toString().toLowerCase() ?? '';
+                                          if (rType != 'error' &&
+                                              rStatus != 'error' &&
+                                              !rMsg.contains('fail') &&
+                                              !rMsg.contains('limit') &&
+                                              (rType == 'success' || rStatus == 'success' || retryRes.containsKey('reqId'))) {
+                                            resendSuccess = true;
+                                          }
+                                        }
                                       } catch (retryErr) {
                                         print("MSG91 resend retryOTP failed: $retryErr. Trying sendOTP fallback...");
                                       }
@@ -620,12 +698,13 @@ class _OtpScreenState extends State<OtpScreen> {
                                           print("MSG91 resend sendOTP fallback exception: $sendErr");
                                         }
                                       }
-                                    } else {
+                                    } else if (_isDemoPhone &&
+                                        _verificationId == 'mock_verification_id') {
                                       await Future.delayed(const Duration(milliseconds: 600));
                                       resendSuccess = true;
                                     }
 
-                                    if (resendSuccess || _verificationId == 'mock_verification_id') {
+                                    if (resendSuccess) {
                                       _verificationId = newReqId;
                                       try {
                                         final prefs = await SharedPreferences.getInstance();
@@ -655,7 +734,7 @@ class _OtpScreenState extends State<OtpScreen> {
                                         setState(() {
                                           _isVerifying = false;
                                           _secondsRemaining = 0;
-                                          _timer.cancel();
+                                          _timer?.cancel();
                                         });
                                         ScaffoldMessenger.of(context).showSnackBar(
                                           const SnackBar(
@@ -688,7 +767,7 @@ class _OtpScreenState extends State<OtpScreen> {
                               ],
                             ),
                           ),
-                    const SizedBox(height: 24),
+                    const SizedBox(height: 18),
 
                     // Verify & Continue Button
                     ElevatedButton(
@@ -763,7 +842,8 @@ class _OtpScreenState extends State<OtpScreen> {
                 ),
               ),
             ),
-          ],
+            ],
+          ),
         ),
       ),
     );

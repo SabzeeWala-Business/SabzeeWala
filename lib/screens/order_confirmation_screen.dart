@@ -70,11 +70,18 @@ class _OrderConfirmationScreenState extends State<OrderConfirmationScreen>
         appState.orders.isNotEmpty ? appState.orders.first : null;
     final orderId = latestOrder?.id ?? 'SW1234567890';
     final deliveryEst = latestOrder?.deliveryTime ?? '14 mins';
+    final String payMethodUpper = latestOrder?.paymentMethod.toUpperCase() ?? 'COD';
+    final String payStatusLower = latestOrder?.paymentStatus.toLowerCase() ?? 'pending';
     final bool isPaid = latestOrder != null &&
-        (latestOrder.paymentMethod == 'ONLINE' ||
-            latestOrder.paymentStatus == 'paid');
-    final String paymentLabel =
-        isPaid ? 'PAID (Online - Cashfree)' : 'Cash on Delivery (COD)';
+        (payStatusLower == 'paid' ||
+            payStatusLower == 'refunded' ||
+            payStatusLower == 'partially_refunded' ||
+            (payMethodUpper != 'COD' && payStatusLower != 'failed'));
+    final String paymentLabel = !isPaid
+        ? 'Cash on Delivery (COD)'
+        : (payStatusLower == 'refunded'
+            ? 'REFUNDED ($payMethodUpper)'
+            : 'PAID (Online - Cashfree)');
     final double paidAmount = latestOrder?.totalAmount ?? 0.0;
     final List<CartItem> items = latestOrder?.items ?? const <CartItem>[];
 

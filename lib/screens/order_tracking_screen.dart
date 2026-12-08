@@ -23,6 +23,7 @@ class _OrderTrackingScreenState extends State<OrderTrackingScreen> with SingleTi
   int _minsRemaining = 12;
   Timer? _countdownTimer;
   Timer? _cancelWindowTimer;
+  Timer? _refundPollTimer;
   bool _isRefreshingRefund = false;
   String _liveColony = "Sabzee Hub Colony";
   double _distanceKm = 1.6;
@@ -36,7 +37,7 @@ class _OrderTrackingScreenState extends State<OrderTrackingScreen> with SingleTi
         position.latitude,
         position.longitude,
       );
-      if (placemarks.isNotEmpty) {
+      if (placemarks.isNotEmpty && mounted) {
         Placemark place = placemarks.first;
         setState(() {
           _liveColony = place.subLocality ?? place.locality ?? "your location";
@@ -109,6 +110,32 @@ class _OrderTrackingScreenState extends State<OrderTrackingScreen> with SingleTi
           (ord.refundStatus == 'REFUND_PENDING' || ord.refundStatus == 'REFUND_PROCESSING' ||
               (ord.refundStatus.isEmpty && ord.paymentMethod.toUpperCase() != 'COD'))) {
         _refreshRefund(ord.id);
+        int polls = 0;
+        _refundPollTimer?.cancel();
+        _refundPollTimer = Timer.periodic(const Duration(seconds: 8), (t) {
+          if (!mounted) {
+            t.cancel();
+            return;
+          }
+          polls++;
+          final appState = Provider.of<AppState>(context, listen: false);
+          final latest = appState.orders.firstWhere(
+            (o) => o.id == ord.id,
+            orElse: () => ord,
+          );
+          final st = latest.refundStatus;
+          if (polls >= 15 ||
+              latest.status.toLowerCase() != 'cancelled' ||
+              st == 'REFUND_SUCCESS' ||
+              st == 'REFUND_FAILED' ||
+              st == 'NONE') {
+            t.cancel();
+            return;
+          }
+          if (!_isRefreshingRefund) {
+            appState.refreshOrderRefundStatus(ord.id).catchError((_) => <String, dynamic>{});
+          }
+        });
       }
     });
   }
@@ -118,6 +145,7 @@ class _OrderTrackingScreenState extends State<OrderTrackingScreen> with SingleTi
     _trackerController.dispose();
     _countdownTimer?.cancel();
     _cancelWindowTimer?.cancel();
+    _refundPollTimer?.cancel();
     super.dispose();
   }
 
@@ -343,7 +371,12 @@ class _OrderTrackingScreenState extends State<OrderTrackingScreen> with SingleTi
     }
     final orderId = latestOrder?.id ?? "SW9828471";
     final String statusLower = latestOrder?.status.toLowerCase() ?? 'placed';
-    final bool isOngoing = latestOrder == null || (statusLower != 'delivered' && statusLower != 'cancelled');
+    final bool isOngoing = latestOrder == null ||
+        (statusLower != 'delivered' &&
+            statusLower != 'cancelled' &&
+            statusLower != 'canceled' &&
+            statusLower != 'returned' &&
+            statusLower != 'rejected');
     final Duration cancelRemaining =
         latestOrder != null ? Order.remainingCancellationWindow(latestOrder.date) : Duration.zero;
     final bool canCancelNow = latestOrder != null && latestOrder.isWithinCancellationWindow();
@@ -359,8 +392,10 @@ class _OrderTrackingScreenState extends State<OrderTrackingScreen> with SingleTi
         elevation: 0.5,
         iconTheme: const IconThemeData(color: AppColors.textDark),
       ),
-      body: Column(
-        crossAxisAlignment: CrossAxisAlignment.stretch,
+      body: SafeArea(
+        top: false,
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
           // 1. Order Status Top Banner
           Container(
@@ -411,7 +446,11 @@ class _OrderTrackingScreenState extends State<OrderTrackingScreen> with SingleTi
                                     : "Arriving in")
                                 : statusLower == 'delivered'
                                     ? "Order Delivered"
-                                    : "Order Cancelled",
+                                    : statusLower == 'returned'
+                                        ? "Order Returned"
+                                        : statusLower == 'rejected'
+                                            ? "Order Rejected"
+                                            : "Order Cancelled",
                             style: const TextStyle(fontSize: 14, fontWeight: FontWeight.bold, color: AppColors.textDark),
                           ),
                           const SizedBox(height: 2),
@@ -583,14 +622,14 @@ class _OrderTrackingScreenState extends State<OrderTrackingScreen> with SingleTi
                                                   style: const TextStyle(fontWeight: FontWeight.bold, fontSize: 13),
                                                 ),
                                                 Text(
-                                                  "${item.product.unit} x ${item.quantity}",
+                                                  "${item.selectedUnit} x ${item.quantity}",
                                                   style: const TextStyle(fontSize: 11, color: AppColors.textLight),
                                                 ),
                                               ],
                                             ),
                                           ),
                                           Text(
-                                            "₹${(item.product.price * item.quantity).toStringAsFixed(0)}",
+                                            "₹${(item.price * item.quantity).toStringAsFixed(0)}",
                                             style: const TextStyle(fontWeight: FontWeight.w800, fontSize: 13),
                                           ),
                                         ],
@@ -645,7 +684,7 @@ class _OrderTrackingScreenState extends State<OrderTrackingScreen> with SingleTi
                               style: const TextStyle(fontSize: 12, color: AppColors.textLight),
                             ),
                           ),
-                          if (statusLower == 'cancelled') _buildRefundDetailsCard(latestOrder),
+                          if (statusLower == 'cancelled' && latestOrder != null) _buildRefundDetailsCard(latestOrder),
                           const SizedBox(height: 24),
                           const Text(
                             "Items in this order:",
@@ -654,13 +693,13 @@ class _OrderTrackingScreenState extends State<OrderTrackingScreen> with SingleTi
                           const SizedBox(height: 10),
                           Builder(
                             builder: (context) {
-                              final currentOrder = latestOrder!;
+                              final items = latestOrder?.items ?? const [];
                               return ListView.builder(
                                 shrinkWrap: true,
                                 physics: const NeverScrollableScrollPhysics(),
-                                itemCount: currentOrder.items.length,
+                                itemCount: items.length,
                                 itemBuilder: (context, idx) {
-                                  final item = currentOrder.items[idx];
+                                  final item = items[idx];
                               return Card(
                                 elevation: 0,
                                 margin: const EdgeInsets.only(bottom: 8),
@@ -682,14 +721,14 @@ class _OrderTrackingScreenState extends State<OrderTrackingScreen> with SingleTi
                                               style: const TextStyle(fontWeight: FontWeight.bold, fontSize: 13),
                                             ),
                                             Text(
-                                              "${item.product.unit} x ${item.quantity}",
+                                              "${item.selectedUnit} x ${item.quantity}",
                                               style: const TextStyle(fontSize: 11, color: AppColors.textLight),
                                             ),
                                           ],
                                         ),
                                       ),
                                       Text(
-                                        "₹${(item.product.price * item.quantity).toStringAsFixed(0)}",
+                                        "₹${(item.price * item.quantity).toStringAsFixed(0)}",
                                         style: const TextStyle(fontWeight: FontWeight.w800, fontSize: 13),
                                       ),
                                     ],
@@ -921,6 +960,7 @@ class _OrderTrackingScreenState extends State<OrderTrackingScreen> with SingleTi
             ),
           ),
         ],
+        ),
       ),
     );
   }

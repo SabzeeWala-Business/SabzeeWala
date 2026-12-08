@@ -513,7 +513,7 @@ class _HomeScreenState extends State<HomeScreen> with AutomaticKeepAliveClientMi
                           border: OutlineInputBorder(),
                           contentPadding: EdgeInsets.symmetric(horizontal: 12, vertical: 12),
                         ),
-                        validator: (v) => v == null || v.length != 10 ? 'Enter 10-digit mobile number' : null,
+                        validator: (v) => v == null || v.trim().length != 10 ? 'Enter 10-digit mobile number' : null,
                       ),
                       const SizedBox(height: 12),
 
@@ -526,7 +526,7 @@ class _HomeScreenState extends State<HomeScreen> with AutomaticKeepAliveClientMi
                           border: OutlineInputBorder(),
                           contentPadding: EdgeInsets.symmetric(horizontal: 12, vertical: 12),
                         ),
-                        validator: (v) => v == null || v.isEmpty ? 'Required' : null,
+                        validator: (v) => v == null || v.trim().isEmpty ? 'Required' : null,
                       ),
                       const SizedBox(height: 12),
 
@@ -539,7 +539,7 @@ class _HomeScreenState extends State<HomeScreen> with AutomaticKeepAliveClientMi
                           border: OutlineInputBorder(),
                           contentPadding: EdgeInsets.symmetric(horizontal: 12, vertical: 12),
                         ),
-                        validator: (v) => v == null || v.isEmpty ? 'Required' : null,
+                        validator: (v) => v == null || v.trim().isEmpty ? 'Required' : null,
                       ),
                       const SizedBox(height: 12),
 
@@ -568,7 +568,7 @@ class _HomeScreenState extends State<HomeScreen> with AutomaticKeepAliveClientMi
                                 border: OutlineInputBorder(),
                                 contentPadding: EdgeInsets.symmetric(horizontal: 12, vertical: 12),
                               ),
-                              validator: (v) => v == null || v.isEmpty ? 'Required' : null,
+                              validator: (v) => v == null || v.trim().isEmpty ? 'Required' : null,
                             ),
                           ),
                           const SizedBox(width: 12),
@@ -583,7 +583,7 @@ class _HomeScreenState extends State<HomeScreen> with AutomaticKeepAliveClientMi
                                 border: OutlineInputBorder(),
                                 contentPadding: EdgeInsets.symmetric(horizontal: 12, vertical: 12),
                               ),
-                              validator: (v) => v == null || v.length != 6 ? 'Enter 6 digits' : null,
+                              validator: (v) => v == null || v.trim().length != 6 ? 'Enter 6 digits' : null,
                             ),
                           ),
                         ],
@@ -681,7 +681,16 @@ class _HomeScreenState extends State<HomeScreen> with AutomaticKeepAliveClientMi
           },
         );
       },
-    );
+    ).whenComplete(() {
+      Future.delayed(const Duration(milliseconds: 300), () {
+        mobileController.dispose();
+        flatController.dispose();
+        areaController.dispose();
+        landmarkController.dispose();
+        cityController.dispose();
+        pinController.dispose();
+      });
+    });
   }
 
   @override
@@ -972,27 +981,35 @@ class _HomeScreenState extends State<HomeScreen> with AutomaticKeepAliveClientMi
                           ),
                           child: Row(
                             children: [
-                              const SizedBox(width: 16),
-                              const Icon(
-                                Icons.search,
-                                color: AppColors.textLight,
-                                size: 20,
-                              ),
-                              const SizedBox(width: 10),
                               Expanded(
                                 child: GestureDetector(
+                                  behavior: HitTestBehavior.opaque,
                                   onTap: () {
                                     Navigator.push(
                                       context,
                                       smoothRoute(const SearchScreen()),
                                     );
                                   },
-                                  child: const Text(
-                                    'Search vegetables, fruits, dairy...',
-                                    style: TextStyle(
-                                      color: AppColors.textLight,
-                                      fontSize: 13,
-                                    ),
+                                  child: const Row(
+                                    children: [
+                                      SizedBox(width: 16),
+                                      Icon(
+                                        Icons.search,
+                                        color: AppColors.textLight,
+                                        size: 20,
+                                      ),
+                                      SizedBox(width: 10),
+                                      Expanded(
+                                        child: Text(
+                                          'Search vegetables, fruits, dairy...',
+                                          overflow: TextOverflow.ellipsis,
+                                          style: TextStyle(
+                                            color: AppColors.textLight,
+                                            fontSize: 13,
+                                          ),
+                                        ),
+                                      ),
+                                    ],
                                   ),
                                 ),
                               ),
@@ -1111,7 +1128,7 @@ class _HomeScreenState extends State<HomeScreen> with AutomaticKeepAliveClientMi
                     iconColor: Colors.deepPurple,
                     bgColor: const Color(0xFFF8F5FB),
                     title: 'FREE DELIVERY',
-                    subtitle: 'On orders above ₹199',
+                    subtitle: 'On orders above ₹139',
                   ),
                   _buildHighlightCard(
                     icon: Icons.currency_rupee_outlined,
@@ -1720,7 +1737,8 @@ class _HomeScreenState extends State<HomeScreen> with AutomaticKeepAliveClientMi
                     ),
                   ),
                   // Top-Left Discount Badge
-                  if (product.originalPrice > product.price)
+                  if (activeOriginalPrice > activePrice &&
+                      (((activeOriginalPrice - activePrice) / activeOriginalPrice) * 100).round() > 0)
                     Positioned(
                       top: 4,
                       left: 4,
@@ -1737,7 +1755,7 @@ class _HomeScreenState extends State<HomeScreen> with AutomaticKeepAliveClientMi
                           ),
                         ),
                         child: Text(
-                          '${product.discountPercent}% OFF',
+                          '${(((activeOriginalPrice - activePrice) / activeOriginalPrice) * 100).round()}% OFF',
                           style: const TextStyle(
                             color: Colors.white,
                             fontSize: 7,
@@ -1775,7 +1793,7 @@ class _HomeScreenState extends State<HomeScreen> with AutomaticKeepAliveClientMi
                       ),
                     ),
                   ),
-                  if (!appState.isProductInStock(product.id))
+                  if (!inStock)
                     Positioned.fill(
                       child: Container(
                         decoration: BoxDecoration(
@@ -2307,10 +2325,11 @@ class _HomeScreenState extends State<HomeScreen> with AutomaticKeepAliveClientMi
     final String messageText = Uri.encodeComponent(
         "Hey! Use my code to sign up on Sabzee and get ₹100 instant cash directly in your wallet to buy fresh groceries! Download now: https://sabzee.page.link/refer");
 
+    final messenger = ScaffoldMessenger.of(context);
     showModalBottomSheet(
       context: context,
       backgroundColor: Colors.transparent,
-      builder: (context) {
+      builder: (sheetCtx) {
         return Container(
           decoration: const BoxDecoration(
             color: Colors.white,
@@ -2337,7 +2356,7 @@ class _HomeScreenState extends State<HomeScreen> with AutomaticKeepAliveClientMi
                   ),
                   IconButton(
                     icon: const Icon(Icons.close),
-                    onPressed: () => Navigator.pop(context),
+                    onPressed: () => Navigator.pop(sheetCtx),
                   ),
                 ],
               ),
@@ -2351,7 +2370,7 @@ class _HomeScreenState extends State<HomeScreen> with AutomaticKeepAliveClientMi
                 icon: const Icon(Icons.share, size: 18),
                 label: const Text("Share on WhatsApp"),
                 onPressed: () async {
-                  Navigator.pop(context);
+                  Navigator.pop(sheetCtx);
                   final Uri whatsappUrl = Uri.parse("https://wa.me/?text=$messageText");
                   try {
                     await launchUrl(whatsappUrl, mode: LaunchMode.externalApplication);
@@ -2360,7 +2379,7 @@ class _HomeScreenState extends State<HomeScreen> with AutomaticKeepAliveClientMi
                     try {
                       await launchUrl(waWeb, mode: LaunchMode.externalApplication);
                     } catch (err) {
-                      ScaffoldMessenger.of(context).showSnackBar(
+                      messenger.showSnackBar(
                         const SnackBar(content: Text("Could not open WhatsApp.")),
                       );
                     }
@@ -2380,12 +2399,12 @@ class _HomeScreenState extends State<HomeScreen> with AutomaticKeepAliveClientMi
                 icon: const Icon(Icons.message_outlined, size: 18),
                 label: const Text("Share via SMS / Text"),
                 onPressed: () async {
-                  Navigator.pop(context);
+                  Navigator.pop(sheetCtx);
                   final Uri smsUrl = Uri.parse("sms:?body=$messageText");
                   try {
                     await launchUrl(smsUrl);
                   } catch (e) {
-                    ScaffoldMessenger.of(context).showSnackBar(
+                    messenger.showSnackBar(
                       const SnackBar(content: Text("Could not open SMS app directly.")),
                     );
                   }

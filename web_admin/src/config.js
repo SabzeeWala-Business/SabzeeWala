@@ -1,8 +1,7 @@
 /** Shared admin config — mirrors Flutter + Express backend */
 export const SUPABASE_URL =
   import.meta.env.VITE_SUPABASE_URL || 'https://mhqyaqvnlurqamojelae.supabase.co';
-export const SUPABASE_ANON_KEY =
-  import.meta.env.VITE_SUPABASE_ANON_KEY || 'eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6Im1ocXlhcXZubHVycWFtb2plbGFlIiwicm9sZSI6InNlcnZpY2Vfcm9sZSIsImlhdCI6MTc5MTg4NTIwNiwiZXhwIjoyMTA3NDYxMjA2fQ.Nmb5WhS0INMzJtzJHUDVRF0rFulzD8qAEJ9Ngt8SzMI';
+export const SUPABASE_ANON_KEY = import.meta.env.VITE_SUPABASE_ANON_KEY || '';
 export const STORAGE_BUCKET = 'SabzeeWala';
 
 /** Permanent cloud backend URL (Render production server) */

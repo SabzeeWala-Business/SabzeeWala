@@ -14,6 +14,7 @@ import 'screens/otp_screen.dart';
 import 'screens/main_shell.dart';
 import 'screens/complete_profile_screen.dart';
 import 'screens/orders_screen.dart';
+import 'screens/order_tracking_screen.dart';
 import 'screens/wallet_screen.dart';
 import 'screens/coupon_screen.dart';
 import 'screens/cart_screen.dart';
@@ -23,7 +24,17 @@ import 'constants/app_env.dart';
 // Global navigator key for notification tap deep-linking
 final GlobalKey<NavigatorState> navigatorKey = GlobalKey<NavigatorState>();
 
-Future<void> _handleNotificationNavigation(Map<String, dynamic> data) async {
+Future<void> handleNotificationNavigation(Map<String, dynamic> data) async {
+  final ctx = navigatorKey.currentContext;
+  if (ctx != null) {
+    try {
+      final appState = Provider.of<AppState>(ctx, listen: false);
+      if (appState.userMobile == null || appState.userMobile!.isEmpty) {
+        return; // Do not bypass login screen
+      }
+    } catch (_) {}
+  }
+
   final actionUrl = data['action_url']?.toString().trim() ?? '';
   if (actionUrl.startsWith('http://') || actionUrl.startsWith('https://')) {
     final uri = Uri.tryParse(actionUrl);
@@ -33,9 +44,36 @@ Future<void> _handleNotificationNavigation(Map<String, dynamic> data) async {
     }
   }
 
-  final rawRoute = actionUrl.startsWith('/')
-      ? actionUrl.toLowerCase()
-      : '/${(data['screen'] ?? 'home').toString().trim().toLowerCase()}';
+  final orderId = (data['orderId'] ?? data['order_id'])?.toString().trim() ?? '';
+  if (orderId.isNotEmpty && ctx != null) {
+    try {
+      final appState = Provider.of<AppState>(ctx, listen: false);
+      final matchIdx = appState.orders.indexWhere((o) => o.id == orderId);
+      if (matchIdx != -1) {
+        navigatorKey.currentState?.push(
+          MaterialPageRoute(
+            builder: (_) => OrderTrackingScreen(order: appState.orders[matchIdx]),
+          ),
+        );
+        return;
+      }
+      navigatorKey.currentState?.pushNamed('/orders');
+      return;
+    } catch (_) {}
+  }
+
+  final String rawBase = (actionUrl.startsWith('/')
+          ? actionUrl.toLowerCase()
+          : '/${(data['screen'] ?? 'home').toString().trim().toLowerCase()}')
+      .split('?')
+      .first;
+
+  if (rawBase == '/home' && ctx != null) {
+    try {
+      Provider.of<AppState>(ctx, listen: false).setNavIndex(0);
+    } catch (_) {}
+    return;
+  }
 
   const supportedRoutes = {
     '/orders': '/orders',
@@ -44,10 +82,9 @@ Future<void> _handleNotificationNavigation(Map<String, dynamic> data) async {
     '/coupons': '/coupons',
     '/cart': '/cart',
     '/categories': '/categories',
-    '/home': '/home',
   };
 
-  final targetRoute = supportedRoutes[rawRoute];
+  final targetRoute = supportedRoutes[rawBase];
   if (targetRoute != null) {
     navigatorKey.currentState?.pushNamed(targetRoute);
   }
@@ -120,7 +157,7 @@ void main() async {
     FirebaseMessaging.onBackgroundMessage(firebaseMessagingBackgroundHandler);
     await NotificationService.instance.initialize(
       onNotificationTap: (data) {
-        _handleNotificationNavigation(data);
+        handleNotificationNavigation(data);
       },
     );
     print("Firebase & FCM successfully initialized.");

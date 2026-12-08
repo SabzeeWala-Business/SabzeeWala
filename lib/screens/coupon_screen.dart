@@ -46,8 +46,8 @@ class _CouponScreenState extends State<CouponScreen> {
 
                 final appState = Provider.of<AppState>(context, listen: false);
                 final coupon = appState.coupons.firstWhere(
-                  (c) => c.code == code,
-                  orElse: () => CouponOffer(code: '', title: '', desc: '', minAmount: 0.0, imageUrl: ''),
+                  (c) => c.code.trim().toUpperCase() == code && c.status.toLowerCase() == 'active',
+                  orElse: () => const CouponOffer(code: '', title: '', desc: '', minAmount: 0.0, imageUrl: ''),
                 );
 
                 if (coupon.code.isEmpty) {
@@ -89,8 +89,10 @@ class _CouponScreenState extends State<CouponScreen> {
                       shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(10)),
                     ),
                   );
-                  Navigator.pop(ctx);
-                  Navigator.pop(context);
+                  if (ctx.mounted) Navigator.pop(ctx);
+                  if (context.mounted && Navigator.canPop(context)) {
+                    Navigator.pop(context);
+                  }
                 }
               },
               style: ElevatedButton.styleFrom(
@@ -103,14 +105,16 @@ class _CouponScreenState extends State<CouponScreen> {
           ],
         );
       },
-    );
+    ).whenComplete(() {
+      Future.delayed(const Duration(milliseconds: 300), controller.dispose);
+    });
   }
 
   @override
   Widget build(BuildContext context) {
     final appState = Provider.of<AppState>(context);
     final subtotal = appState.cartSubtotal;
-    final allActiveCoupons = appState.coupons.where((c) => c.status == 'active').toList();
+    final allActiveCoupons = appState.coupons.where((c) => c.status.toLowerCase() == 'active').toList();
     final featured = allActiveCoupons.where((c) => !c.isBrandAddon && c.code != 'BHIM50' && c.code != 'HDFC150').toList();
     final addons = allActiveCoupons.where((c) => c.isBrandAddon).toList();
     final effectiveFeatured = featured.isNotEmpty ? featured : allActiveCoupons;

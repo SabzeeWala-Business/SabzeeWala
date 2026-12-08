@@ -36,13 +36,18 @@ export function buildOtpSession({ phone, name, token, role = 'admin' }) {
   };
 }
 
+export function hasValidAdminJwt(session) {
+  const token = session?.access_token;
+  return Boolean(token && !String(token).startsWith('otp_'));
+}
+
 /**
  * Resolve current Admin Authorization token (backend OTP JWT or Supabase Auth JWT)
  * for authenticated calls to Express backend notification & admin APIs.
  */
 export async function getAdminAccessToken() {
   const otpSession = getOtpSession();
-  if (otpSession?.access_token && !String(otpSession.access_token).startsWith('otp_')) {
+  if (hasValidAdminJwt(otpSession)) {
     return otpSession.access_token;
   }
   try {

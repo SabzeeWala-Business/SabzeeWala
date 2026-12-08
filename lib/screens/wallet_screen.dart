@@ -12,15 +12,24 @@ class WalletScreen extends StatefulWidget {
   State<WalletScreen> createState() => _WalletScreenState();
 }
 
-class _WalletScreenState extends State<WalletScreen> {
+class _WalletScreenState extends State<WalletScreen> with WidgetsBindingObserver {
   final TextEditingController _amountController = TextEditingController();
   bool _isLoading = true;
+  VoidCallback? _onResumePaymentCheck;
 
   @override
   void initState() {
     super.initState();
+    WidgetsBinding.instance.addObserver(this);
     CashfreeService().init();
     _loadWalletData();
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (state == AppLifecycleState.resumed) {
+      _onResumePaymentCheck?.call();
+    }
   }
 
   Future<void> _loadWalletData() async {
@@ -34,6 +43,8 @@ class _WalletScreenState extends State<WalletScreen> {
 
   @override
   void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
+    _onResumePaymentCheck = null;
     _amountController.dispose();
     super.dispose();
   }
@@ -62,11 +73,61 @@ class _WalletScreenState extends State<WalletScreen> {
       ),
       builder: (modalContext) {
         bool processing = false;
+        bool callbackHandled = false;
+        bool verificationInFlight = false;
+        bool modalClosed = false;
+        String? activeOrderId;
         String statusText = "Initializing secure connection...";
 
         return StatefulBuilder(
           builder: (builderContext, setModalState) {
+            Future<void> verifyAndFinishWalletOrder(String targetOrderId) async {
+              if (!mounted || callbackHandled || verificationInFlight) return;
+              verificationInFlight = true;
+              if (!modalClosed && builderContext.mounted) {
+                setModalState(() {
+                  processing = true;
+                  statusText = "Checking Payment Status...";
+                });
+              }
+              final credited = await appState.creditWalletPayment(
+                orderId: targetOrderId,
+                amount: amount,
+              );
+              verificationInFlight = false;
+              if (!mounted) return;
+              if (credited) {
+                callbackHandled = true;
+                modalClosed = true;
+                _onResumePaymentCheck = null;
+                try {
+                  rootNavigator.pop();
+                } catch (_) {}
+                _amountController.clear();
+                _showSuccessDialog(amount, targetOrderId);
+              } else {
+                if (!modalClosed && builderContext.mounted) {
+                  setModalState(() {
+                    processing = true;
+                    statusText = "Payment pending confirmation. Tap Verify again or Cancel.";
+                  });
+                }
+                messenger.showSnackBar(
+                  const SnackBar(
+                    content: Text("Payment status pending. Tap Verify or wait a moment for sync."),
+                    backgroundColor: Colors.orange,
+                  ),
+                );
+                Future.delayed(const Duration(seconds: 3), () {
+                  if (mounted) _loadWalletData();
+                });
+              }
+            }
+
             void launchCashfreePayment({String paymentMethod = 'upi', String? upiAppPackage}) async {
+              if (processing) return;
+              callbackHandled = false;
+              verificationInFlight = false;
               setModalState(() {
                 processing = true;
                 statusText = upiAppPackage != null
@@ -88,10 +149,19 @@ class _WalletScreenState extends State<WalletScreen> {
 
                 final paymentSessionId = sessionData['paymentSessionId'] as String;
                 final orderId = sessionData['orderId'] as String;
+                activeOrderId = orderId;
                 final envStr = sessionData['environment'] as String? ?? 'PRODUCTION';
                 final environment = envStr == 'PRODUCTION'
                     ? CFEnvironment.PRODUCTION
                     : CFEnvironment.SANDBOX;
+
+                _onResumePaymentCheck = () {
+                  Future.delayed(const Duration(milliseconds: 800), () {
+                    if (!callbackHandled && activeOrderId != null && mounted) {
+                      verifyAndFinishWalletOrder(activeOrderId!);
+                    }
+                  });
+                };
 
                 setModalState(() {
                   statusText = paymentMethod == 'upi'
@@ -107,11 +177,15 @@ class _WalletScreenState extends State<WalletScreen> {
                   upiAppPackage: upiAppPackage,
                   onSuccess: (verifiedOrderId) async {
                     debugPrint("[Wallet Payment Success] Verified Order ID: $verifiedOrderId");
-                    if (!mounted) return;
+                    if (callbackHandled || !mounted) return;
+                    callbackHandled = true;
+                    _onResumePaymentCheck = null;
 
-                    setModalState(() {
-                      statusText = "Payment Verified! Crediting Wallet...";
-                    });
+                    if (!modalClosed && builderContext.mounted) {
+                      setModalState(() {
+                        statusText = "Payment Verified! Crediting Wallet...";
+                      });
+                    }
 
                     final credited = await appState.creditWalletPayment(
                       orderId: verifiedOrderId,
@@ -119,7 +193,12 @@ class _WalletScreenState extends State<WalletScreen> {
                     );
 
                     if (!mounted) return;
-                    rootNavigator.pop();
+                    if (!modalClosed) {
+                      modalClosed = true;
+                      try {
+                        rootNavigator.pop();
+                      } catch (_) {}
+                    }
 
                     _amountController.clear();
                     if (credited) {
@@ -138,16 +217,22 @@ class _WalletScreenState extends State<WalletScreen> {
                   },
                   onFailure: (message, failedOrderId) {
                     debugPrint("[Wallet Payment Failure]: $message");
-                    if (!mounted) return;
+                    if (callbackHandled || !mounted) return;
+                    callbackHandled = true;
+                    _onResumePaymentCheck = null;
 
-                    try {
-                      rootNavigator.pop();
-                    } catch (_) {}
+                    if (!modalClosed) {
+                      modalClosed = true;
+                      try {
+                        rootNavigator.pop();
+                      } catch (_) {}
+                    }
 
                     _showFailureDialog(message);
                   },
                 );
               } catch (e) {
+                _onResumePaymentCheck = null;
                 debugPrint("[Wallet Cashfree Session Error]: $e");
                 if (!mounted) return;
 
@@ -194,10 +279,33 @@ class _WalletScreenState extends State<WalletScreen> {
                           ),
                           const SizedBox(height: 8),
                           const Text(
-                            "Please do not close the app or press back",
+                            "Please complete the payment in your UPI app or tap below after returning.",
                             textAlign: TextAlign.center,
                             style: TextStyle(fontSize: 12, color: Colors.grey),
                           ),
+                          if (activeOrderId != null) ...[
+                            const SizedBox(height: 18),
+                            ElevatedButton.icon(
+                              onPressed: () => verifyAndFinishWalletOrder(activeOrderId!),
+                              icon: const Icon(Icons.refresh_rounded, size: 17),
+                              style: ElevatedButton.styleFrom(
+                                backgroundColor: AppColors.primary,
+                                foregroundColor: Colors.white,
+                                shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(10)),
+                              ),
+                              label: const Text("Verify Payment Status"),
+                            ),
+                            const SizedBox(height: 8),
+                            TextButton(
+                              onPressed: () {
+                                callbackHandled = true;
+                                modalClosed = true;
+                                _onResumePaymentCheck = null;
+                                Navigator.pop(modalContext);
+                              },
+                              child: const Text("Cancel", style: TextStyle(color: Colors.redAccent)),
+                            ),
+                          ],
                         ],
                       ),
                     )
@@ -420,7 +528,9 @@ class _WalletScreenState extends State<WalletScreen> {
           },
         );
       },
-    );
+    ).whenComplete(() {
+      _onResumePaymentCheck = null;
+    });
   }
 
   Widget _buildPaymentTile({

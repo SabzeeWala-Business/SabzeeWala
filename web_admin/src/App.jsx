@@ -1,5 +1,5 @@
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
-import { supabase, getOtpSession, clearOtpSession } from './supabase';
+import { supabase, getOtpSession, clearOtpSession, hasValidAdminJwt } from './supabase';
 import { useNotifications } from './hooks/useNotifications';
 import AuthScreen from './components/AuthScreen';
 import AdminThemedBackground from './components/AdminThemedBackground';
@@ -67,7 +67,6 @@ const NAV = [
     label: 'Growth',
     items: [
       { id: 'coupons', label: 'Coupons', icon: '🏷️' },
-      { id: 'notifications', label: 'Notifications', icon: '🔔' },
       { id: 'reviews', label: 'Reviews', icon: '⭐' },
       { id: 'support', label: 'Support', icon: '💬' },
       { id: 'refunds', label: 'Refunds', icon: '💸' },
@@ -89,6 +88,7 @@ export default function App() {
   const [session, setSession] = useState(null);
   const [adminProfile, setAdminProfile] = useState(null);
   const [accessError, setAccessError] = useState('');
+  const [reauthNotice, setReauthNotice] = useState('');
   const [loading, setLoading] = useState(true);
   const [page, setPage] = useState('dashboard');
   const [pending, setPending] = useState(0);
@@ -120,6 +120,15 @@ export default function App() {
     (async () => {
       const otp = getOtpSession();
       if (otp?.user) {
+        if (!hasValidAdminJwt(otp)) {
+          clearOtpSession();
+          if (!cancelled) {
+            setSession(null);
+            setReauthNotice('Your admin session was upgraded for security. Please verify OTP once to refresh your access token.');
+            setLoading(false);
+          }
+          return;
+        }
         if (!cancelled) {
           setSession(otp);
           setLoading(false);
@@ -162,11 +171,11 @@ export default function App() {
 
       try {
         let q = supabase.from('admin_users').select('*');
-        if (email && phone) {
+        if (email && phone.length === 10) {
           q = q.or(`email.ilike.${email},mobile.ilike.%${phone}%`);
         } else if (email) {
           q = q.ilike('email', email);
-        } else if (phone) {
+        } else if (phone.length === 10) {
           q = q.ilike('mobile', `%${phone}%`);
         }
         const { data } = await q.limit(1);
@@ -294,7 +303,15 @@ export default function App() {
   }
 
   if (!session) {
-    return <AuthScreen onLoginSuccess={setSession} />;
+    return (
+      <AuthScreen
+        initialNotice={reauthNotice}
+        onLoginSuccess={(nextSession) => {
+          setReauthNotice('');
+          setSession(nextSession);
+        }}
+      />
+    );
   }
 
   const adminName =
@@ -374,7 +391,7 @@ export default function App() {
       case 'coupons':
         return <CouponsPage />;
       case 'notifications':
-        return <NotificationsPage />;
+        return <NotificationsPage onReauth={logout} />;
       case 'reviews':
         return <ReviewsPage />;
       case 'support':

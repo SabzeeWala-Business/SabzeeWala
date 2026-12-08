@@ -295,14 +295,44 @@ class _SearchScreenState extends State<SearchScreen> {
       'Rice',
     ];
 
-    // All categories list matching screenshot 5
-    final List<Map<String, dynamic>> categoryList = [
-      {'name': 'Vegetables', 'icon': Icons.eco_outlined, 'color': Colors.green},
-      {'name': 'Fruits', 'icon': Icons.apple, 'color': Colors.red},
-      {'name': 'Dairy', 'icon': Icons.egg_alt_outlined, 'color': Colors.blue},
-      {'name': 'Bakery', 'icon': Icons.bakery_dining_outlined, 'color': Colors.orange},
-      {'name': 'Snacks', 'icon': Icons.cookie_outlined, 'color': Colors.amber},
-    ];
+    // Build category list dynamically from catalog categories (falling back cleanly if empty)
+    IconData _categoryIconFor(String name) {
+      final n = name.toLowerCase();
+      if (n.contains('fruit')) return Icons.apple;
+      if (n.contains('dairy') || n.contains('milk') || n.contains('egg')) return Icons.egg_alt_outlined;
+      if (n.contains('bakery') || n.contains('bread')) return Icons.bakery_dining_outlined;
+      if (n.contains('snack') || n.contains('munch')) return Icons.cookie_outlined;
+      if (n.contains('beverag') || n.contains('drink')) return Icons.local_cafe_outlined;
+      if (n.contains('veg')) return Icons.eco_outlined;
+      return Icons.category_outlined;
+    }
+
+    Color _categoryColorFor(String name) {
+      final n = name.toLowerCase();
+      if (n.contains('fruit')) return Colors.red;
+      if (n.contains('dairy') || n.contains('milk')) return Colors.blue;
+      if (n.contains('bakery') || n.contains('bread')) return Colors.orange;
+      if (n.contains('snack')) return Colors.amber;
+      if (n.contains('beverag') || n.contains('drink')) return Colors.teal;
+      return Colors.green;
+    }
+
+    final List<Map<String, dynamic>> categoryList = appState.categories.isNotEmpty
+        ? appState.categories
+            .map((c) => {
+                  'name': c.name,
+                  'icon': _categoryIconFor(c.name),
+                  'color': _categoryColorFor(c.name),
+                })
+            .toList()
+        : [
+            {'name': 'Vegetables', 'icon': Icons.eco_outlined, 'color': Colors.green},
+            {'name': 'Fruits', 'icon': Icons.apple, 'color': Colors.red},
+            {'name': 'Dairy', 'icon': Icons.egg_alt_outlined, 'color': Colors.blue},
+            {'name': 'Bakery', 'icon': Icons.bakery_dining_outlined, 'color': Colors.orange},
+            {'name': 'Snacks', 'icon': Icons.cookie_outlined, 'color': Colors.amber},
+            {'name': 'Beverages', 'icon': Icons.local_cafe_outlined, 'color': Colors.teal},
+          ];
 
     return Scaffold(
       backgroundColor: const Color(0xFFF9FBF9),
@@ -543,7 +573,9 @@ class _SearchScreenState extends State<SearchScreen> {
                           onTap: () {
                             appState.setSelectedCategoryByName(cat['name'] as String);
                             appState.setNavIndex(1);
-                            Navigator.pop(context); // Go to categories in home shell
+                            if (Navigator.canPop(context)) {
+                              Navigator.popUntil(context, (route) => route.isFirst);
+                            }
                           },
                           hoverColor: const Color(0xFFF9FBF9),
                           leading: Container(
@@ -731,7 +763,7 @@ class _SearchScreenState extends State<SearchScreen> {
                             ),
                             const SizedBox(width: 10),
                             // Add to cart buttons
-                            !appState.isProductInStock(product.id)
+                            !appState.isProductInStock(product.id, selectedUnit: selectedUnit)
                                 ? Container(
                                     padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
                                     decoration: BoxDecoration(

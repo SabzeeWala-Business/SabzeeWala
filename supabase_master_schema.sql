@@ -593,7 +593,8 @@ DECLARE
     'purchase_orders', 'delivery_partners', 'users', 'profiles', 'addresses',
     'orders', 'order_items', 'cart', 'wishlists', 'wallet_transactions',
     'coupons', 'admin_users', 'admin_roles', 'user_sessions', 'notifications',
-    'support_tickets', 'employees', 'companies', 'outlets'
+    'support_tickets', 'employees', 'companies', 'outlets',
+    'reviews', 'refunds', 'returns'
   ];
 BEGIN
   FOREACH t IN ARRAY tbls LOOP
@@ -1708,3 +1709,32 @@ BEGIN
   insert into inventory (variant_id, in_stock) values ('bv_sting_energy_drink_var_3', true) on conflict (variant_id) do nothing;
 
 END $$;
+
+-- ============================================================================
+-- 13. PRODUCTION SCHEMA EXTENSIONS & ATOMIC WALLET RPC
+-- ============================================================================
+ALTER TABLE public.orders ADD COLUMN IF NOT EXISTS delivery_time text;
+
+CREATE OR REPLACE FUNCTION public.adjust_wallet_balance(
+  p_user_id text,
+  p_delta numeric
+)
+RETURNS numeric
+LANGUAGE plpgsql
+SECURITY DEFINER
+AS $$
+DECLARE
+  v_next numeric;
+BEGIN
+  UPDATE public.users
+  SET wallet_balance = GREATEST(0, ROUND((COALESCE(wallet_balance, 0) + COALESCE(p_delta, 0))::numeric, 2))
+  WHERE id = p_user_id
+  RETURNING wallet_balance INTO v_next;
+
+  IF NOT FOUND THEN
+    RAISE EXCEPTION 'User % not found in users table', p_user_id;
+  END IF;
+
+  RETURN v_next;
+END;
+$$;

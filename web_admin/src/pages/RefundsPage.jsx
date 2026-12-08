@@ -645,7 +645,9 @@ export default function RefundsPage() {
               <strong>Reason:</strong> {inspectRefund.reason}
             </div>
 
-            {inspectRefund.status !== 'completed' && inspectRefund.status !== 'rejected' ? (
+            {(inspectRefund.status !== 'completed' &&
+              (inspectRefund.status !== 'rejected' ||
+                normalizeRefundTrackingStatus(inspectRefund) === 'REFUND_FAILED')) ? (
               <>
                 <div className="sz-field">
                   <label>

@@ -206,6 +206,20 @@ class AppState extends ChangeNotifier {
         _loadWishlistFromDb(savedMobile);
       }
 
+      final String? savedTimesJson = prefs.getString('order_delivery_times');
+      if (savedTimesJson != null && savedTimesJson.isNotEmpty) {
+        try {
+          final decoded = jsonDecode(savedTimesJson);
+          if (decoded is Map) {
+            decoded.forEach((k, v) {
+              if (k != null && v != null && v.toString().trim().isNotEmpty) {
+                _persistedOrderDeliveryTimes[k.toString()] = v.toString();
+              }
+            });
+          }
+        } catch (_) {}
+      }
+
       if (_hasSelectedLocation) {
         prefs.setBool('has_selected_location', true);
       }
@@ -424,6 +438,7 @@ class AppState extends ChangeNotifier {
     }
     if (_userMobile != null && _userMobile!.isNotEmpty) {
       await _loadCartFromDb(_userMobile!);
+      unawaited(_reconcilePendingOnlineOrder());
     }
   }
 
@@ -527,6 +542,8 @@ class AppState extends ChangeNotifier {
         } else {
           notifyListeners();
         }
+      }).catchError((e) {
+        debugPrint('[Admin role check handled]: $e');
       });
     }
 
@@ -553,8 +570,21 @@ class AppState extends ChangeNotifier {
     if (_userRole == 'admin') {
       _ordersSub = _supabaseService.listenToAllOrders().listen(
         (liveOrders) {
+          final Map<String, String> preservedTimes = {
+            ..._persistedOrderDeliveryTimes,
+            for (final o in _orders)
+              if (o.deliveryTime.startsWith('Scheduled:') || o.deliveryTime.contains('Note:'))
+                o.id: o.deliveryTime,
+          };
           _orders.clear();
-          _orders.addAll(liveOrders);
+          _orders.addAll(liveOrders.map((o) {
+            final customTime = preservedTimes[o.id];
+            final s = o.status.toLowerCase();
+            if (customTime != null && s != 'delivered' && s != 'cancelled' && s != 'canceled') {
+              return o.copyWith(deliveryTime: customTime);
+            }
+            return o;
+          }));
           _orders.sort((a, b) => b.date.compareTo(a.date));
           notifyListeners();
         },
@@ -565,8 +595,21 @@ class AppState extends ChangeNotifier {
     } else {
       _ordersSub = _supabaseService.listenToOrders(uid).listen(
         (liveOrders) {
+          final Map<String, String> preservedTimes = {
+            ..._persistedOrderDeliveryTimes,
+            for (final o in _orders)
+              if (o.deliveryTime.startsWith('Scheduled:') || o.deliveryTime.contains('Note:'))
+                o.id: o.deliveryTime,
+          };
           _orders.clear();
-          _orders.addAll(liveOrders);
+          _orders.addAll(liveOrders.map((o) {
+            final customTime = preservedTimes[o.id];
+            final s = o.status.toLowerCase();
+            if (customTime != null && s != 'delivered' && s != 'cancelled' && s != 'canceled') {
+              return o.copyWith(deliveryTime: customTime);
+            }
+            return o;
+          }));
           _orders.sort((a, b) => b.date.compareTo(a.date));
           notifyListeners();
         },
@@ -579,6 +622,12 @@ class AppState extends ChangeNotifier {
 
   Future<void> logout() async {
     _heartbeatTimer?.cancel();
+    _addressesSub?.cancel();
+    _ordersSub?.cancel();
+    _cancelAllDbCartSyncTimers();
+    final String? prevMobile = _userMobile;
+    await NotificationService.instance.clearTokenOnLogout(prevMobile);
+
     try {
       final prefs = await SharedPreferences.getInstance();
       await prefs.remove('user_mobile');
@@ -586,7 +635,18 @@ class AppState extends ChangeNotifier {
       await prefs.remove('user_email');
       await prefs.remove('profile_status');
       await prefs.remove('local_cart_cache');
-      
+      await prefs.remove('local_addresses_cache');
+      await prefs.remove('user_current_location');
+      await prefs.remove('has_selected_location');
+      await prefs.remove('wallet_balance');
+      await prefs.remove('favorite_product_ids');
+      await prefs.remove('user_profile_image_url');
+      await prefs.remove('user_profile_avatar_preset');
+      await prefs.remove('sabzee_auth_token');
+      await prefs.remove('pending_online_order_recovery');
+      await prefs.remove('order_delivery_times');
+      _persistedOrderDeliveryTimes.clear();
+
       // Clear any cached OTP sessions
       for (final key in prefs.getKeys()) {
         if (key.startsWith('otp_session_')) {
@@ -603,8 +663,22 @@ class AppState extends ChangeNotifier {
     _userName = "User Name";
     _userEmail = "user@example.com";
     _profileStatus = "incomplete";
+    _userRole = 'customer';
     _hasClaimedReferralReward = false;
+    _walletBalance = 0.0;
+    _walletTransactions.clear();
     _cart.clear();
+    _selectedProductUnits.clear();
+    _appliedCouponCode = null;
+    _couponRemovedManually = false;
+    _selectedDeliverySlot = null;
+    _isStorePickup = false;
+    _useWallet = false;
+    _outOfStockProductIds.clear();
+    _cancellingOrderIds.clear();
+    _addresses.clear();
+    _orders.clear();
+    _favoriteProductIds.clear();
     _currentNavIndex = 0;
     syncUserBackend();
     notifyListeners();
@@ -613,9 +687,11 @@ class AppState extends ChangeNotifier {
   /// Request permanent deletion of user account and associated personal data
   Future<bool> deleteAccount() async {
     final phone = _userMobile;
+    bool ok = true;
     if (phone != null && phone.isNotEmpty) {
-      await _supabaseService.deleteUserAccount(phone);
+      ok = await _supabaseService.deleteUserAccount(phone);
     }
+    if (!ok) return false;
     await logout();
     return true;
   }
@@ -705,6 +781,7 @@ class AppState extends ChangeNotifier {
   String? get userMobile => _userMobile;
 
   void setUserMobile(String mobile) async {
+    final String? prevMobile = _userMobile;
     _userMobile = mobile;
     try {
       final prefs = await SharedPreferences.getInstance();
@@ -712,7 +789,12 @@ class AppState extends ChangeNotifier {
     } catch (e) {
       print("Failed to persist login state: $e");
     }
+    if (prevMobile != null && prevMobile.isNotEmpty && prevMobile != mobile) {
+      unawaited(NotificationService.instance.clearTokenOnLogout(prevMobile));
+      unawaited(_supabaseService.syncUserProfile(mobile, _userName, email: _userEmail));
+    }
     syncUserBackend();
+    NotificationService.instance.syncTokenWithSupabase(mobile);
     notifyListeners();
   }
 
@@ -730,6 +812,7 @@ class AppState extends ChangeNotifier {
     }
     _supabaseService.syncUserProfile(mobile, name, email: _userEmail);
     syncUserBackend();
+    NotificationService.instance.syncTokenWithSupabase(mobile);
     _loadWishlistFromDb(mobile);
     _loadCartFromDb(mobile);
     notifyListeners();
@@ -2091,28 +2174,31 @@ class AppState extends ChangeNotifier {
       return null;
     }
     if (_appliedCouponCode != null) {
-      // Check if it is still eligible
+      // Check if it is still active and eligible
       final coupon = coupons.firstWhere(
-        (c) => c.code.toLowerCase() == _appliedCouponCode!.toLowerCase(),
+        (c) => c.code.trim().toLowerCase() == _appliedCouponCode!.trim().toLowerCase(),
         orElse: () => const CouponOffer(code: '', title: '', desc: '', minAmount: 0.0, imageUrl: ''),
       );
-      if (coupon.code.isNotEmpty && cartSubtotal >= coupon.minAmount) {
-        return _appliedCouponCode;
+      if (coupon.code.isNotEmpty &&
+          coupon.status.toLowerCase() == 'active' &&
+          cartSubtotal >= coupon.minAmount) {
+        return coupon.code;
       }
     }
     
     // Auto-apply: only consider coupons when cart meets ₹200 minimum
     if (cartSubtotal < 200) return null;
     
-    // Otherwise, find the best eligible coupon automatically!
+    // Otherwise, find the best eligible active coupon automatically!
     CouponOffer? bestCoupon;
     double maxDiscount = -1.0;
     for (var coupon in coupons) {
+      if (coupon.status.toLowerCase() != 'active') continue;
       if (cartSubtotal >= coupon.minAmount) {
         double discount = 0.0;
         if (coupon.isFreeDelivery) {
-          discount = deliveryFee;
-        } else if (coupon.code == 'HDFC150') {
+          discount = activeDeliveryFee;
+        } else if (coupon.code.toUpperCase() == 'HDFC150') {
           discount = (cartSubtotal * 0.10).roundToDouble();
           if (discount > 150.0) discount = 150.0;
         } else if (coupon.discountPercent > 0) {
@@ -2137,13 +2223,13 @@ class AppState extends ChangeNotifier {
     final code = appliedCouponCode;
     if (code == null) return 0.0;
     final coupon = coupons.firstWhere(
-      (c) => c.code.toLowerCase() == code.toLowerCase(),
+      (c) => c.code.trim().toLowerCase() == code.trim().toLowerCase(),
       orElse: () => const CouponOffer(code: '', title: '', desc: '', minAmount: 0.0, imageUrl: ''),
     );
-    if (coupon.code.isEmpty) return 0.0;
+    if (coupon.code.isEmpty || coupon.status.toLowerCase() != 'active') return 0.0;
     if (cartSubtotal < coupon.minAmount) return 0.0;
-    if (coupon.isFreeDelivery) return deliveryFee;
-    if (coupon.code == 'HDFC150') {
+    if (coupon.isFreeDelivery) return activeDeliveryFee;
+    if (coupon.code.toUpperCase() == 'HDFC150') {
       final double discount = (cartSubtotal * 0.10).roundToDouble();
       return discount > 150.0 ? 150.0 : discount;
     }
@@ -2400,9 +2486,15 @@ class AppState extends ChangeNotifier {
     final String activeBackend = cashfreeService.cloudBackendUrl ?? cashfreeService.backendBaseUrl;
     if (activeBackend.isNotEmpty) {
       try {
+        final prefs = await SharedPreferences.getInstance();
+        final token = prefs.getString('sabzee_auth_token')?.trim() ?? '';
+        final headers = <String, String>{
+          'Accept': 'application/json',
+          if (token.isNotEmpty) 'Authorization': 'Bearer $token',
+        };
         final url = '${activeBackend.replaceAll(RegExp(r'/+$'), '')}/api/wallet/balance/$uid';
         final response = await http
-            .get(Uri.parse(url), headers: {'Accept': 'application/json'})
+            .get(Uri.parse(url), headers: headers)
             .timeout(const Duration(seconds: 15));
 
         if (response.statusCode == 200) {
@@ -2497,12 +2589,14 @@ class AppState extends ChangeNotifier {
       );
 
       if (verification['success'] == true) {
+        final double verifiedAmt = (verification['amountAdded'] as num?)?.toDouble() ?? 0.0;
+        final double creditAmt = verifiedAmt > 0 ? verifiedAmt : amount;
         if (verification['isDirectVerified'] == true) {
-          await _applyDirectWalletCreditToSupabase(uid: uid, orderId: orderId, amount: amount);
+          await _applyDirectWalletCreditToSupabase(uid: uid, orderId: orderId, amount: creditAmt);
         } else if (verification['newBalance'] != null) {
           _walletBalance = (verification['newBalance'] as num).toDouble();
         } else {
-          _walletBalance += amount;
+          _walletBalance += creditAmt;
         }
         await _removePendingWalletOrder(uid, orderId);
         final prefs = await SharedPreferences.getInstance();
@@ -2582,19 +2676,18 @@ class AppState extends ChangeNotifier {
     if (_supabaseService.isSupabaseAvailable) {
       final uid = _userMobile ?? _supabaseService.currentUserId;
       if (uid.isNotEmpty) {
-        _supabaseService.client!
-            .from('users')
-            .update({'wallet_balance': _walletBalance})
-            .eq('id', uid)
-            .then((_) {
-              _supabaseService.client!.from('wallet_transactions').insert({
-                'user_id': uid,
-                'amount': amount,
-                'type': 'deposit',
-                'description': 'Referral reward cash credited',
-                'status': 'completed',
-              }).then((_) => fetchWalletData());
-            });
+        _supabaseService.adjustWalletBalance(uid, amount).then((nextBal) {
+          if (nextBal != null) {
+            _walletBalance = nextBal;
+          }
+          _supabaseService.client!.from('wallet_transactions').insert({
+            'user_id': uid,
+            'amount': amount,
+            'type': 'deposit',
+            'description': 'Referral reward cash credited',
+            'status': 'completed',
+          }).then((_) => fetchWalletData());
+        });
       }
     }
     notifyListeners();
@@ -2616,7 +2709,7 @@ class AppState extends ChangeNotifier {
     return _walletBalance > rawTotal ? rawTotal : _walletBalance;
   }
 
-  double get totalSavings => mrpDiscount + (isDeliveryFree ? deliveryFee : 0.0) + (isHandlingFree ? packagingFee : 0.0) + couponDiscount + walletDeduction;
+  double get totalSavings => mrpDiscount + (isDeliveryFree ? deliveryFee : 0.0) + (isHandlingFree ? packagingFee : 0.0) + couponDiscount;
 
   double get cartTotal => (cartSubtotal + activeDeliveryFee + activeHandlingFee + handlingCharge - couponDiscount - walletDeduction).clamp(0.0, double.infinity);
 
@@ -2689,9 +2782,10 @@ class AppState extends ChangeNotifier {
     if (s == '600 ml' || s == '600ml') return '600 ml';
     if (s == '750 ml' || s == '750ml') return '750 ml';
     if (s == '1 l' || s == '1l' || s == '1 liter' || s == '1 litre') return '1 L';
-    if (s == '1.2 l' || s == '1.2l') return '1.2 L';
-    if (s == '1.25 l' || s == '1.25l') return '1.25 L';
+    if (s == '1.2 l' || s == '1.2l' || s == '1.2 liter' || s == '1.2 litre') return '1.2 L';
+    if (s == '1.25 l' || s == '1.25l' || s == '1.25 liter' || s == '1.25 litre') return '1.25 L';
     if (s == '2 l' || s == '2l' || s == '2 liter' || s == '2 litre') return '2 L';
+    if (s == '2.25 l' || s == '2.25l' || s == '2.25 liter' || s == '2.25 litre') return '2.25 L';
     if (s == '5 l' || s == '5l' || s == '5 liter' || s == '5 litre') return '5 L';
     if (s == '1 pcs' || s == '1pcs' || s == '1 piece' || s == '1 pc') return '1 pcs';
     return raw.trim();
@@ -2779,8 +2873,7 @@ class AppState extends ChangeNotifier {
     String? matchedOldKey;
     CartItem? existingItem;
     for (final entry in _cart.entries) {
-      if (entry.key.startsWith("${productId}_") ||
-          entry.value.product.id == productId ||
+      if (entry.value.product.id == productId ||
           (entry.value.product.productId.isNotEmpty && entry.value.product.productId == productId)) {
         matchedOldKey = entry.key;
         existingItem = entry.value;
@@ -2800,6 +2893,7 @@ class AppState extends ChangeNotifier {
       final int maxLimit = getMaxLimitForProduct(liveProduct, selectedUnit: normUnit);
 
       if (maxLimit <= 0) {
+        _selectedProductUnits[liveProduct.id] = existingItem.selectedUnit;
         notifyListeners();
         return;
       }
@@ -2807,7 +2901,6 @@ class AppState extends ChangeNotifier {
       final int clampedQty = existingItem.quantity > maxLimit ? maxLimit : existingItem.quantity;
 
       _cart.removeWhere((k, v) =>
-          k.startsWith("${liveProduct.id}_") ||
           v.product.id == liveProduct.id ||
           (v.product.productId.isNotEmpty && v.product.productId == liveProduct.id));
 
@@ -2836,8 +2929,7 @@ class AppState extends ChangeNotifier {
 
   String? getCartUnitForProduct(String productId) {
     for (final entry in _cart.entries) {
-      if (entry.key.startsWith("${productId}_") ||
-          entry.value.product.id == productId ||
+      if (entry.value.product.id == productId ||
           (entry.value.product.productId.isNotEmpty && entry.value.product.productId == productId)) {
         return entry.value.selectedUnit;
       }
@@ -2891,8 +2983,7 @@ class AppState extends ChangeNotifier {
     // Clean up any other unit entries for this product (and remove their old variant_id from DB)
     final List<String> removedVariantIds = [];
     _cart.removeWhere((k, v) {
-      final matches = (k.startsWith("${liveProduct.id}_") ||
-              v.product.id == liveProduct.id ||
+      final matches = (v.product.id == liveProduct.id ||
               (v.product.productId.isNotEmpty && v.product.productId == liveProduct.id)) &&
           k != key;
       if (matches && v.variantId.isNotEmpty) {
@@ -2942,7 +3033,7 @@ class AppState extends ChangeNotifier {
       }
       _scheduleDbCartSync(variantId, safeQty, imageUrl: liveProduct.imageUrl);
     }
-    _couponRemovedManually = false;
+    if (_cart.isEmpty) _couponRemovedManually = false;
     notifyListeners();
   }
 
@@ -2951,7 +3042,11 @@ class AppState extends ChangeNotifier {
         (product.productId.isNotEmpty ? findProductById(product.productId) : null) ??
         product;
 
-    if (_outOfStockProductIds.contains(product.id) || _outOfStockProductIds.contains(liveProduct.id)) {
+    if (liveProduct.isSoldOut ||
+        _outOfStockProductIds.contains(product.id) ||
+        _outOfStockProductIds.contains(product.productId) ||
+        _outOfStockProductIds.contains(liveProduct.id) ||
+        _outOfStockProductIds.contains(liveProduct.productId)) {
       return false;
     }
 
@@ -2998,7 +3093,6 @@ class AppState extends ChangeNotifier {
         }
         _scheduleDbCartSync(variantId, nextQty, imageUrl: liveProduct.imageUrl);
       }
-      _couponRemovedManually = false;
       notifyListeners();
       return true;
     }
@@ -3032,7 +3126,6 @@ class AppState extends ChangeNotifier {
     if (newQty > 0) {
       _scheduleDbCartSync(variantId, newQty, imageUrl: liveProduct.imageUrl);
     }
-    _couponRemovedManually = false;
     notifyListeners();
     return true;
   }
@@ -3076,7 +3169,7 @@ class AppState extends ChangeNotifier {
     }
     _persistCartLocally();
     _scheduleDbCartSync(existingVariantId, newQty, imageUrl: liveProduct.imageUrl);
-    _couponRemovedManually = false;
+    if (_cart.isEmpty) _couponRemovedManually = false;
     notifyListeners();
   }
 
@@ -3099,7 +3192,7 @@ class AppState extends ChangeNotifier {
     _persistCartLocally();
     final String vid = (removed != null && removed.variantId.isNotEmpty) ? removed.variantId : liveProduct.id;
     _scheduleDbCartSync(vid, 0);
-    _couponRemovedManually = false;
+    if (_cart.isEmpty) _couponRemovedManually = false;
     notifyListeners();
   }
 
@@ -3114,8 +3207,7 @@ class AppState extends ChangeNotifier {
     // Check if product is in cart under any unit
     int total = 0;
     _cart.forEach((key, item) {
-      if (key.startsWith("${productId}_") ||
-          item.product.id == productId ||
+      if (item.product.id == productId ||
           (item.product.productId.isNotEmpty && item.product.productId == productId)) {
         total += item.quantity;
       }
@@ -3243,7 +3335,10 @@ class AppState extends ChangeNotifier {
       // and allow checkout to proceed without wiping the cart!
       if (response == null || (response as List).isEmpty) {
         for (final item in _cart.values) {
-          if (_outOfStockProductIds.contains(item.product.id)) {
+          if (item.product.isSoldOut ||
+              _outOfStockProductIds.contains(item.product.id) ||
+              _outOfStockProductIds.contains(item.product.productId) ||
+              _outOfStockProductIds.contains(item.variantId)) {
             return "${item.product.name} is currently out of stock.";
           }
         }
@@ -3264,6 +3359,14 @@ class AppState extends ChangeNotifier {
         final String lookupId = cartItem.variantId.isNotEmpty ? cartItem.variantId : cartItem.product.id;
         final dbRow = dbVariants[lookupId];
         if (dbRow == null) {
+          if (cartItem.product.isSoldOut ||
+              _outOfStockProductIds.contains(cartItem.product.id) ||
+              _outOfStockProductIds.contains(cartItem.product.productId) ||
+              _outOfStockProductIds.contains(cartItem.variantId)) {
+            _cart.remove(cartKey);
+            cartUpdated = true;
+            messages.add("${cartItem.product.name} (${cartItem.selectedUnit}) is currently out of stock.");
+          }
           continue;
         }
 
@@ -3278,6 +3381,7 @@ class AppState extends ChangeNotifier {
 
         if (isSoldOut) {
           _cart.remove(cartKey);
+          _scheduleDbCartSync(lookupId, 0);
           cartUpdated = true;
           messages.add("${cartItem.product.name} (${cartItem.selectedUnit}) is currently out of stock.");
           continue;
@@ -3285,6 +3389,7 @@ class AppState extends ChangeNotifier {
 
         if (cartItem.quantity > stockTotal && stockTotal > 0) {
           cartItem.quantity = stockTotal;
+          _scheduleDbCartSync(lookupId, stockTotal);
           cartUpdated = true;
           messages.add("Only $stockTotal units of ${cartItem.product.name} (${cartItem.selectedUnit}) are available.");
         }
@@ -3320,6 +3425,272 @@ class AppState extends ChangeNotifier {
   // Orders State
   final List<Order> _orders = [];
   final Set<String> _cancellingOrderIds = {};
+  final Map<String, String> _persistedOrderDeliveryTimes = {};
+
+  void _rememberOrderDeliveryTime(String orderId, String devTime) {
+    if (orderId.isEmpty || devTime.isEmpty || devTime == '14 mins') return;
+    _persistedOrderDeliveryTimes[orderId] = devTime;
+    SharedPreferences.getInstance().then((prefs) {
+      prefs.setString('order_delivery_times', jsonEncode(_persistedOrderDeliveryTimes));
+    }).catchError((_) {});
+  }
+
+  /// Pre-creates an unpaid pending order in Supabase & local recovery storage before launching Cashfree/UPI.
+  Future<void> preparePendingOnlineOrder({
+    required String orderId,
+    required String paymentMethod,
+    required double amount,
+    String? instructions,
+  }) async {
+    if (_cart.isEmpty || orderId.isEmpty) return;
+    final uid = userMobile ?? _supabaseService.currentUserId;
+    final List<CartItem> itemsSnapshot = List<CartItem>.from(_cart.values);
+    final double liveDeliveryFee = activeDeliveryFee;
+    final String devTime = _selectedDeliverySlot != null
+        ? 'Scheduled: $_selectedDeliverySlot'
+        : (instructions != null && instructions.trim().isNotEmpty)
+            ? '14 mins (Note: $instructions)'
+            : '14 mins';
+    final String custName = userName.isNotEmpty && userName != "User Name" ? userName : 'Customer';
+    final String custPhone = userMobile ?? '';
+    final String deliveryAddressText = selectedAddress != null
+        ? '${selectedAddress!.addressLine}, ${selectedAddress!.city} - ${selectedAddress!.pinCode}'
+        : _userCurrentLocation;
+
+    final pendingOrder = Order(
+      id: orderId,
+      date: DateTime.now(),
+      status: 'placed',
+      items: itemsSnapshot,
+      totalAmount: amount,
+      deliveryTime: devTime,
+      paymentMethod: paymentMethod.toUpperCase(),
+      paymentStatus: 'pending',
+      customerName: custName,
+      customerPhone: custPhone,
+      deliveryAddress: deliveryAddressText,
+    );
+
+    _rememberOrderDeliveryTime(orderId, devTime);
+
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      await prefs.setString(
+        'pending_online_order_recovery',
+        jsonEncode({
+          'orderId': orderId,
+          'paymentMethod': paymentMethod,
+          'amount': amount,
+          'instructions': instructions ?? '',
+          'deliveryTime': devTime,
+          'addressId': selectedAddress?.id ?? '',
+          'deliveryAddress': deliveryAddressText,
+          'deliveryFee': liveDeliveryFee,
+          'useWallet': _useWallet,
+          'walletDeduction': walletDeduction,
+          'items': itemsSnapshot
+              .map((it) => {
+                    'product_id': it.product.id,
+                    'variant_id': it.variantId,
+                    'quantity': it.quantity,
+                    'selected_unit': it.selectedUnit,
+                  })
+              .toList(),
+          'createdAt': DateTime.now().toIso8601String(),
+        }),
+      );
+    } catch (_) {}
+
+    if (_supabaseService.isSupabaseAvailable && uid.isNotEmpty) {
+      String addressId = selectedAddress?.id ?? '';
+      if (addressId.isEmpty) {
+        final fallbackAddress = Address(
+          id: generateUuid(),
+          title: 'Home',
+          fullName: userName.isNotEmpty ? userName : 'Customer',
+          mobile: uid,
+          addressLine: _userCurrentLocation,
+          landmark: '',
+          city: '',
+          pinCode: '',
+          isSelected: true,
+        );
+        _addresses.insert(0, fallbackAddress);
+        notifyListeners();
+        await _saveAddressesToLocalCache();
+        await _supabaseService.saveAddress(uid, fallbackAddress);
+        addressId = fallbackAddress.id;
+      }
+      try {
+        await _supabaseService.placeOrder(
+          uid,
+          pendingOrder,
+          addressId,
+          paymentMethod: paymentMethod,
+          deliveryFee: liveDeliveryFee,
+          deliveryAddress: deliveryAddressText,
+          initialPaymentStatus: 'pending',
+          deductStock: false,
+        );
+      } catch (e) {
+        debugPrint('[PendingOnlineOrder] DB pre-create warning: $e');
+      }
+    }
+  }
+
+  Future<void> abandonPendingOnlineOrder(String orderId) async {
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      final raw = prefs.getString('pending_online_order_recovery');
+      if (raw != null) {
+        final map = jsonDecode(raw);
+        if (map is Map && map['orderId']?.toString() == orderId) {
+          await prefs.remove('pending_online_order_recovery');
+        }
+      }
+    } catch (_) {}
+    if (orderId.isNotEmpty) {
+      await _supabaseService.markPreCreatedOrderAbandoned(orderId);
+    }
+  }
+
+  Future<bool> _finalizeRecoveredPaidOnlineOrder(
+    SharedPreferences prefs,
+    Map<String, dynamic> rec,
+    String orderId,
+  ) async {
+    if (_orders.any((o) => o.id == orderId && o.paymentStatus.toLowerCase() == 'paid')) {
+      final uid = userMobile ?? _supabaseService.currentUserId;
+      if (rec['items'] is List && (rec['items'] as List).isNotEmpty) {
+        _cart.clear();
+        _persistCartLocally();
+        if (uid.isNotEmpty) {
+          await _supabaseService.clearCartFromDb(uid);
+        }
+        notifyListeners();
+      }
+      await prefs.remove('pending_online_order_recovery');
+      return true;
+    }
+
+    if (_cart.isEmpty && rec['items'] is List) {
+      for (final rawItem in (rec['items'] as List)) {
+        if (rawItem is! Map) continue;
+        final pid = (rawItem['product_id'] ?? '').toString();
+        final vid = (rawItem['variant_id'] ?? '').toString();
+        final qty = rawItem['quantity'] is num
+            ? (rawItem['quantity'] as num).toInt()
+            : (int.tryParse(rawItem['quantity']?.toString() ?? '1') ?? 1);
+        final unitStr = normalizeUnit((rawItem['selected_unit'] ?? '').toString());
+        final prod = (vid.isNotEmpty ? findProductById(vid) : null) ?? findProductById(pid);
+        if (prod != null && qty > 0) {
+          final resolvedUnit = unitStr.isNotEmpty ? unitStr : getProductSelectedUnit(prod);
+          final prices = getProductPriceForUnit(prod, resolvedUnit);
+          _cart["${prod.id}_$resolvedUnit"] = CartItem(
+            product: prod,
+            variantId: vid.isNotEmpty ? vid : getVariantIdForUnit(prod, resolvedUnit),
+            quantity: qty,
+            selectedUnit: resolvedUnit,
+            price: prices['price'] ?? prod.price,
+            originalPrice: prices['originalPrice'] ?? prod.originalPrice,
+          );
+        }
+      }
+    }
+    if (rec['useWallet'] == true && !_useWallet) {
+      _useWallet = true;
+    }
+    if (_cart.isNotEmpty) {
+      final placed = await placeOrderAndSync(
+        (rec['paymentMethod'] ?? 'upi').toString(),
+        instructions: rec['instructions']?.toString(),
+        customAmount: (rec['amount'] as num?)?.toDouble(),
+        customOrderId: orderId,
+      );
+      if (placed) {
+        await prefs.remove('pending_online_order_recovery');
+        return true;
+      }
+    }
+    return false;
+  }
+
+  Future<Map<String, dynamic>?> inspectUnresolvedPendingOnlineOrder() async {
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      final raw = prefs.getString('pending_online_order_recovery');
+      if (raw == null || raw.isEmpty) return null;
+      final Map<String, dynamic> rec = jsonDecode(raw) as Map<String, dynamic>;
+      final String orderId = (rec['orderId'] ?? '').toString().trim();
+      if (orderId.isEmpty) {
+        await prefs.remove('pending_online_order_recovery');
+        return null;
+      }
+      final createdAt = DateTime.tryParse((rec['createdAt'] ?? '').toString());
+      if (createdAt != null && DateTime.now().difference(createdAt).inMinutes >= 25) {
+        await abandonPendingOnlineOrder(orderId);
+        return null;
+      }
+
+      if (_orders.any((o) => o.id == orderId && o.paymentStatus.toLowerCase() == 'paid')) {
+        await _finalizeRecoveredPaidOnlineOrder(prefs, rec, orderId);
+        return {'status': 'paid', 'orderId': orderId};
+      }
+
+      final verification = await CashfreeService().verifyOrderPayment(
+        orderId: orderId,
+        maxAttempts: 1,
+      );
+      if (verification.isPaid) {
+        final finalized = await _finalizeRecoveredPaidOnlineOrder(prefs, rec, orderId);
+        if (finalized) {
+          return {'status': 'paid', 'orderId': orderId};
+        }
+      } else if (verification.status == PaymentVerificationStatus.cancelled ||
+          verification.status == PaymentVerificationStatus.failed ||
+          verification.status == PaymentVerificationStatus.expired) {
+        await abandonPendingOnlineOrder(orderId);
+        return null;
+      } else {
+        return {
+          'status': 'pending',
+          'orderId': orderId,
+          'amount': (rec['amount'] as num?)?.toDouble(),
+          'paymentMethod': (rec['paymentMethod'] ?? 'upi').toString(),
+        };
+      }
+    } catch (_) {}
+    return null;
+  }
+
+  Future<void> _reconcilePendingOnlineOrder() async {
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      final raw = prefs.getString('pending_online_order_recovery');
+      if (raw == null || raw.isEmpty) return;
+      final Map<String, dynamic> rec = jsonDecode(raw) as Map<String, dynamic>;
+      final String orderId = (rec['orderId'] ?? '').toString().trim();
+      if (orderId.isEmpty) {
+        await prefs.remove('pending_online_order_recovery');
+        return;
+      }
+      if (_orders.any((o) => o.id == orderId && o.paymentStatus.toLowerCase() == 'paid')) {
+        await _finalizeRecoveredPaidOnlineOrder(prefs, rec, orderId);
+        return;
+      }
+      final verification = await CashfreeService().verifyOrderPayment(
+        orderId: orderId,
+        maxAttempts: 1,
+      );
+      if (verification.isPaid) {
+        await _finalizeRecoveredPaidOnlineOrder(prefs, rec, orderId);
+      } else if (verification.status == PaymentVerificationStatus.cancelled ||
+          verification.status == PaymentVerificationStatus.failed ||
+          verification.status == PaymentVerificationStatus.expired) {
+        await abandonPendingOnlineOrder(orderId);
+      }
+    } catch (_) {}
+  }
 
   List<Order> get orders => _orders;
   bool isCancellingOrder(String orderId) => _cancellingOrderIds.contains(orderId);
@@ -3426,16 +3797,37 @@ class AppState extends ChangeNotifier {
   }
 
   void placeOrder(String paymentMethod, {String? instructions, double? customAmount, String? customOrderId}) {
-    if (_cart.isEmpty) return;
+    unawaited(
+      placeOrderAndSync(
+        paymentMethod,
+        instructions: instructions,
+        customAmount: customAmount,
+        customOrderId: customOrderId,
+      ).catchError((_) => true),
+    );
+  }
+
+  Future<bool> placeOrderAndSync(
+    String paymentMethod, {
+    String? instructions,
+    double? customAmount,
+    String? customOrderId,
+  }) async {
+    if (_cart.isEmpty) return false;
     if (customOrderId != null && _orders.any((o) => o.id == customOrderId)) {
-      return; // Prevent duplicate order placement
+      return true; // Prevent duplicate order placement
     }
 
     // Cancel any pending debounced cart DB writes so they cannot race with clearCartFromDb
     _cancelAllDbCartSyncTimers();
 
-    // Capture totals, fees, wallet deduction & items BEFORE clearing _cart
+    // Capture totals, fees, wallet deduction, cart & slot BEFORE clearing _cart
     final double walletUsed = walletDeduction;
+    final bool prevUseWallet = _useWallet;
+    final double prevWalletBalance = _walletBalance;
+    final String? prevSlot = _selectedDeliverySlot;
+    final String? prevCoupon = _appliedCouponCode;
+    final Map<String, CartItem> prevCart = Map<String, CartItem>.from(_cart);
     final double liveDeliveryFee = activeDeliveryFee;
     final double amount = customAmount ?? cartTotal;
     final List<CartItem> itemsSnapshot = List<CartItem>.from(_cart.values);
@@ -3447,21 +3839,20 @@ class AppState extends ChangeNotifier {
       SharedPreferences.getInstance().then((prefs) {
         prefs.setDouble('wallet_balance', _walletBalance);
       });
-      
+
       if (_supabaseService.isSupabaseAvailable && uid.isNotEmpty) {
-        _supabaseService.client!
-            .from('users')
-            .update({'wallet_balance': _walletBalance})
-            .eq('id', uid)
-            .then((_) {
-              _supabaseService.client!.from('wallet_transactions').insert({
-                'user_id': uid,
-                'amount': -walletUsed,
-                'type': 'purchase',
-                'description': 'Order payment using wallet',
-                'status': 'completed',
-              }).then((_) => fetchWalletData());
-            });
+        _supabaseService.adjustWalletBalance(uid, -walletUsed).then((nextBal) {
+          if (nextBal != null) {
+            _walletBalance = nextBal;
+          }
+          _supabaseService.client!.from('wallet_transactions').insert({
+            'user_id': uid,
+            'amount': -walletUsed,
+            'type': 'purchase',
+            'description': 'Order payment using wallet',
+            'status': 'completed',
+          }).then((_) => fetchWalletData());
+        });
       }
     }
 
@@ -3514,6 +3905,7 @@ class AppState extends ChangeNotifier {
       deliveryAddress: deliveryAddressText,
     );
 
+    _rememberOrderDeliveryTime(newOrderId, devTime);
     _orders.insert(0, newOrder);
     _cart.clear();
     _isStorePickup = false;
@@ -3523,9 +3915,9 @@ class AppState extends ChangeNotifier {
     _persistCartLocally();
     notifyListeners();
 
-    if (uid.isNotEmpty) {
-      _supabaseService.clearCartFromDb(uid);
-    }
+    SharedPreferences.getInstance()
+        .then((p) => p.remove('pending_online_order_recovery'))
+        .catchError((_) => false);
 
     // Ensure address exists in DB — user_id must match users.id (mobile)
     String addressId = selectedAddress?.id ?? '';
@@ -3541,18 +3933,54 @@ class AppState extends ChangeNotifier {
         pinCode: '',
         isSelected: true,
       );
-      addAddress(fallbackAddress);
+      _addresses.insert(0, fallbackAddress);
+      notifyListeners();
+      await _saveAddressesToLocalCache();
+      if (_supabaseService.isSupabaseAvailable && uid.isNotEmpty) {
+        await _supabaseService.saveAddress(uid, fallbackAddress);
+      }
       addressId = fallbackAddress.id;
     }
 
-    _supabaseService.placeOrder(
-      uid,
-      newOrder,
-      addressId,
-      paymentMethod: normPaymentMethod,
-      deliveryFee: liveDeliveryFee,
-      deliveryAddress: deliveryAddressText,
-    );
+    if (!_supabaseService.isSupabaseAvailable || uid.isEmpty) {
+      return true;
+    }
+
+    try {
+      await _supabaseService.placeOrder(
+        uid,
+        newOrder,
+        addressId,
+        paymentMethod: normPaymentMethod,
+        deliveryFee: liveDeliveryFee,
+        deliveryAddress: deliveryAddressText,
+      );
+      await _supabaseService.clearCartFromDb(uid);
+      return true;
+    } catch (e) {
+      debugPrint('[OrderSync] Supabase insert failed for $newOrderId: $e');
+      // Only restore cart/state for non-paid COD/Wallet failures (paid Cashfree orders remain tracked & webhook-reconciled)
+      if (paymentStatusVal != 'paid' || normPaymentMethod == 'WALLET') {
+        _orders.removeWhere((o) => o.id == newOrderId);
+        _cart.addAll(prevCart);
+        _selectedDeliverySlot = prevSlot;
+        _appliedCouponCode = prevCoupon;
+        _useWallet = prevUseWallet;
+        _walletBalance = prevWalletBalance;
+        if (prevUseWallet && walletUsed > 0) {
+          try {
+            final prefs = await SharedPreferences.getInstance();
+            await prefs.setDouble('wallet_balance', prevWalletBalance);
+            await _supabaseService.adjustWalletBalance(uid, walletUsed);
+          } catch (_) {}
+        }
+        _persistCartLocally();
+        notifyListeners();
+        return false;
+      }
+      await _supabaseService.clearCartFromDb(uid);
+      return true;
+    }
   }
 
   void updateOrderStatus(String orderId, String newStatus) async {
@@ -3664,10 +4092,14 @@ class AppState extends ChangeNotifier {
     if (_outOfStockProductIds.contains(productId)) return false;
     for (var p in _products) {
       if (p.id == productId || p.productId == productId || (p.variants != null && p.variants!.any((v) => v.id == productId))) {
-        if (p.isSoldOut || _outOfStockProductIds.contains(p.id)) return false;
+        if (p.isSoldOut ||
+            _outOfStockProductIds.contains(p.id) ||
+            (p.productId.isNotEmpty && _outOfStockProductIds.contains(p.productId))) {
+          return false;
+        }
         if (selectedUnit != null && p.variants != null && p.variants!.isNotEmpty) {
           final v = findVariantOption(p, selectedUnit);
-          if (v != null) return v.stock > 0;
+          if (v != null) return v.stock > 0 && !_outOfStockProductIds.contains(v.id);
         }
         return true;
       }
@@ -3740,10 +4172,12 @@ class AppState extends ChangeNotifier {
         _cart.clear();
         for (final itemStr in cartData) {
           final Map<String, dynamic> itemMap = json.decode(itemStr) as Map<String, dynamic>;
-          final String prodId = (itemMap['product_id'] ?? '') as String;
-          final String? savedVarId = itemMap['variant_id'] as String?;
-          final int qty = itemMap['quantity'] as int;
-          final String rawUnit = (itemMap['selected_unit'] ?? '') as String;
+          final String prodId = (itemMap['product_id'] ?? '').toString();
+          final String? savedVarId = itemMap['variant_id']?.toString();
+          final int qty = itemMap['quantity'] is num
+              ? (itemMap['quantity'] as num).toInt()
+              : (int.tryParse(itemMap['quantity']?.toString() ?? '0') ?? 0);
+          final String rawUnit = (itemMap['selected_unit'] ?? '').toString();
 
           final Product? prod = (savedVarId != null && savedVarId.isNotEmpty ? findProductById(savedVarId) : null) ??
               findProductById(prodId);
@@ -3754,13 +4188,16 @@ class AppState extends ChangeNotifier {
             final String unit = options.contains(normRaw)
                 ? normRaw
                 : (options.isNotEmpty ? options.first : normalizeUnit(prod.unit));
+            final int maxLimit = getMaxLimitForProduct(prod, selectedUnit: unit);
+            if (maxLimit <= 0 || qty <= 0) continue;
+            final int safeQty = qty > maxLimit ? maxLimit : qty;
             final String variantId = getVariantIdForUnit(prod, unit);
             final String key = "${prod.id}_$unit";
             final prices = getProductPriceForUnit(prod, unit);
             _cart[key] = CartItem(
               product: prod,
               variantId: variantId,
-              quantity: qty,
+              quantity: safeQty,
               selectedUnit: unit,
               price: prices['price'] ?? prod.price,
               originalPrice: prices['originalPrice'] ?? prod.originalPrice,
@@ -3775,12 +4212,15 @@ class AppState extends ChangeNotifier {
   }
 
   Future<void> _loadCartFromDb(String userId) async {
-    final dbCart = await _supabaseService.fetchCart(userId);
-    if (dbCart.isNotEmpty) {
-      for (final row in dbCart) {
-        final String? varId = row['variant_id'] as String?;
-        final int? qty = row['quantity'] as int?;
-        if (varId != null && qty != null && qty > 0) {
+    try {
+      final dbCart = await _supabaseService.fetchCart(userId);
+      if (dbCart.isNotEmpty) {
+        for (final row in dbCart) {
+          final String? varId = row['variant_id']?.toString();
+          final int? qty = row['quantity'] is num
+              ? (row['quantity'] as num).toInt()
+              : int.tryParse(row['quantity']?.toString() ?? '');
+          if (varId != null && qty != null && qty > 0) {
           final Product? prod = findProductById(varId);
           if (prod != null) {
             // Only add if this product is not already present in the cart under any unit
@@ -3796,22 +4236,29 @@ class AppState extends ChangeNotifier {
                   }
                 }
               }
-              final String key = "${prod.id}_$matchedUnit";
-              final prices = getProductPriceForUnit(prod, matchedUnit);
-              _cart[key] = CartItem(
-                product: prod,
-                variantId: varId,
-                quantity: qty,
-                selectedUnit: matchedUnit,
-                price: prices['price'] ?? prod.price,
-                originalPrice: prices['originalPrice'] ?? prod.originalPrice,
-              );
+              final int maxLimit = getMaxLimitForProduct(prod, selectedUnit: matchedUnit);
+              if (maxLimit > 0) {
+                final int safeQty = qty > maxLimit ? maxLimit : qty;
+                final String key = "${prod.id}_$matchedUnit";
+                final prices = getProductPriceForUnit(prod, matchedUnit);
+                _cart[key] = CartItem(
+                  product: prod,
+                  variantId: varId,
+                  quantity: safeQty,
+                  selectedUnit: matchedUnit,
+                  price: prices['price'] ?? prod.price,
+                  originalPrice: prices['originalPrice'] ?? prod.originalPrice,
+                );
+              }
             }
           }
+          }
         }
+        _persistCartLocally();
+        notifyListeners();
       }
-      _persistCartLocally();
-      notifyListeners();
+    } catch (e) {
+      debugPrint("Failed to load cart from DB: $e");
     }
   }
 
@@ -3820,6 +4267,7 @@ class AppState extends ChangeNotifier {
     _cancelAllDbCartSyncTimers();
     _stockSub?.cancel();
     _addressesSub?.cancel();
+    _ordersSub?.cancel();
     _heartbeatTimer?.cancel();
     if (_catalogSubscription != null && _supabaseService.isSupabaseAvailable) {
       try {
